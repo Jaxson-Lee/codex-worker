@@ -27,18 +27,60 @@ import { promisify } from "node:util";
 const execFileAsync = promisify(execFile);
 
 const SERVER_NAME = "codex-worker";
-const SERVER_VERSION = "1.3.0";
+const SERVER_VERSION = "1.4.0";
 const COORDINATOR_STARTED_AT = nowIso();
 const COORDINATOR_PID = process.ppid || process.pid;
 const COORDINATOR_ID = (
   process.env.ANTIGRAVITY_CONVERSATION_ID?.trim() ||
   process.env.AGY_CONVERSATION_ID?.trim() ||
   process.env.CODEX_COORDINATOR_ID?.trim()
-)?.slice(0, 32) || `agy-${new Date(COORDINATOR_STARTED_AT).toTimeString().slice(0, 5).replace(":", "")}-${crypto.randomBytes(2).toString("hex")}`;
+)?.slice(0, 64) || `agy-${new Date(COORDINATOR_STARTED_AT).toTimeString().slice(0, 5).replace(":", "")}-${crypto.randomBytes(2).toString("hex")}`;
+
+const coordinatorProperties = {
+  coordinator_id: { type: "string", description: "Current Antigravity Conversation ID." },
+  coordinator_name: { type: "string", description: "Short title of the current Antigravity conversation." },
+};
+
+function coordinator(args, previous) {
+  return {
+    coordinator_id: String(args.coordinator_id ?? previous?.coordinator_id ?? "").trim().slice(0, 64) || COORDINATOR_ID,
+    coordinator_name: String(args.coordinator_name ?? previous?.coordinator_name ?? "").trim().slice(0, 80) || null,
+  };
+}
+
+async function lookupCoordinatorName(meta) {
+  const { ANTIGRAVITY_LS_ADDRESS: address, ANTIGRAVITY_CSRF_TOKEN: token } = process.env;
+  const conversationId = meta.coordinator_id;
+  if (meta.coordinator_name || !address || !token ||
+      !/^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i.test(conversationId)) return;
+  try {
+    const response = await fetch(`http://${address}/product.v1.ConversationService/GetConversation`, {
+      method: "POST",
+      redirect: "error",
+      signal: AbortSignal.timeout(1200),
+      headers: {
+        "Content-Type": "application/json",
+        "Connect-Protocol-Version": "1",
+        "x-antigravity-csrf-token": token,
+      },
+      body: JSON.stringify({ conversationId }),
+    });
+    if (!response.ok) return;
+    const { conversation } = await response.json();
+    const title = conversation?.annotations?.title || conversation?.state?.summary;
+    if (typeof title === "string" && title.trim()) {
+      meta.coordinator_name = title.trim().slice(0, 80);
+      writeMeta(meta);
+    }
+  } catch {
+    // Title enrichment is optional, even when the language server is offline.
+  }
+}
 
 function jobOrigin(meta) {
   return {
     coordinator_id: meta.coordinator_id || null,
+    coordinator_name: meta.coordinator_name || null,
     workspace_name: meta.workspace_name || path.basename(meta.cwd || "") || meta.cwd || null,
   };
 }
@@ -600,6 +642,7 @@ function processCodexEvent(job, event) {
  * Spawn a Codex CLI subprocess and attach streaming collectors.
  */
 function spawnCodexJob({
+  origin,
   mode,
   args,
   cwd,
@@ -635,7 +678,7 @@ function spawnCodexJob({
 
   const meta = {
     job_id: jobId,
-    coordinator_id: COORDINATOR_ID,
+    ...origin,
     coordinator_pid: COORDINATOR_PID,
     coordinator_started_at: COORDINATOR_STARTED_AT,
     workspace_name: path.basename(path.resolve(cwd)) || path.resolve(cwd),
@@ -707,6 +750,7 @@ function spawnCodexJob({
   meta.pid = child.pid || null;
   writeMeta(meta);
   activeJobs.set(jobId, job);
+  if (!meta.coordinator_name) setImmediate(() => lookupCoordinatorName(meta));
 
   // Write prompt to stdin if supplied, then close stdin so Codex begins
   try {
@@ -1022,6 +1066,7 @@ async function handleCodexStart(args) {
   ];
 
   const job = spawnCodexJob({
+    origin: coordinator(args),
     mode: "exec",
     args: cliArgs,
     cwd,
@@ -1100,6 +1145,7 @@ async function handleCodexReview(args) {
           : `Review git commit '${args.commit}'.`;
       const combinedPrompt = `${scopedHint}\n\nAdditional review instructions:\n${args.prompt}`;
       return handleCodexStart({
+        ...coordinator(args),
         prompt: combinedPrompt,
         cwd,
         sandbox: "read-only",
@@ -1112,6 +1158,7 @@ async function handleCodexReview(args) {
   }
 
   const job = spawnCodexJob({
+    origin: coordinator(args),
     mode: "review",
     args: cliArgs,
     cwd,
@@ -1186,6 +1233,7 @@ async function handleCodexResume(args) {
   ];
 
   const job = spawnCodexJob({
+    origin: coordinator(args, prevMeta),
     mode: "resume",
     args: cliArgs,
     cwd,
@@ -1571,6 +1619,7 @@ const TOOLS = [
     inputSchema: {
       type: "object",
       properties: {
+        ...coordinatorProperties,
         prompt: {
           type: "string",
           description:
@@ -1626,6 +1675,7 @@ const TOOLS = [
     inputSchema: {
       type: "object",
       properties: {
+        ...coordinatorProperties,
         cwd: {
           type: "string",
           description: "Absolute path to the Git repository.",
@@ -1666,6 +1716,7 @@ const TOOLS = [
     inputSchema: {
       type: "object",
       properties: {
+        ...coordinatorProperties,
         job_id: {
           type: "string",
           description:

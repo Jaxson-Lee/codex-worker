@@ -13,6 +13,8 @@ Use the `codex-worker` MCP tools to treat local Codex as an asynchronous special
 
 ## Available MCP Tools
 
+Always pass both fields to `codex_start`, `codex_review` and `codex_resume`. Set `coordinator_id` to the current Antigravity Conversation ID from system context and `coordinator_name` to a short, human-readable conversation title such as "Auth Refactor".
+
 | Tool | Purpose |
 | :--- | :--- |
 | `codex_models` | Dynamically inspect local Codex CLI version, default `model`/`reasoning_effort`, and live available models from `~/.codex/models_cache.json`. |

@@ -2,7 +2,18 @@
   "name": "codex-worker-monitor",
   "displayName": "Codex Worker Monitor",
   "publisher": "jaxson-lee",
-  "version": "1.3.0",
+  "version": "1.4.0",
+  "description": "Real-time sidebar, status bar, live logs, diff view, and cancellation monitor for codex-worker (Antigravity + OpenAI Codex CLI).",
+  "license": "MIT",
+  "icon": "media/icon.png",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Jaxson-Lee/codex-worker.git"
+  },
+  "homepage": "https://github.com/Jaxson-Lee/codex-worker#readme",
+  "bugs": { "url": "https://github.com/Jaxson-Lee/codex-worker/issues" },
+  "categories": ["Other", "Visualization"],
+  "keywords": ["codex", "antigravity", "mcp", "ai", "agent", "monitor"],
   "engines": {
     "vscode": "^1.85.0"
   },

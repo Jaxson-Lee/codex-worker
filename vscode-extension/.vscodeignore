@@ -1,0 +1,7 @@
+install.ps1
+install.sh
+*.vsix
+.DS_Store
+Thumbs.db
+*.log
+test*

@@ -96,12 +96,16 @@ function sessions(cwd, jobs) {
   const list = groups(jobs, m => m.coordinator_id || "legacy");
   const newestTime = Math.max(...list.map(g => g.newest));
   return list.sort(groupOrder).map(({ key, members, running, newest, summary }) => {
+    const name = members.slice().sort((a, b) => started(b) - started(a))
+      .find(j => j.meta.coordinator_name?.trim())?.meta.coordinator_name.trim();
     const item = groupItem("codexSession", [cwd, key],
-      key === "legacy" ? "Legacy Session" : "Session " + key,
+      name || (key === "legacy" ? "Earlier Jobs (Unlabeled)" : "Session " + key.slice(0, 16)),
       running || newest === newestTime, "comment-discussion", running && "charts.blue");
     const times = members.map(j => Date.parse(j.meta.coordinator_started_at)).filter(Number.isFinite);
     const start = Math.min(...(times.length ? times : members.map(started)));
-    item.description = new Date(start).toTimeString().slice(0, 5) + " · " + summary;
+    item.description = [name && key !== "legacy" && key.slice(0, 8),
+      new Date(start).toTimeString().slice(0, 5), summary].filter(Boolean).join(" · ");
+    item.tooltip = [name, key !== "legacy" && key, summary].filter(Boolean).join("\n");
     item.children = members.map(job => jobItem(job));
     return item;
   });
@@ -122,6 +126,11 @@ function workspaces(jobs) {
   });
 }
 
+function compactLabel(value) {
+  const chars = Array.from(value.replace(/\s+/g, " "));
+  return chars.length > 24 ? chars.slice(0, 23).join("") + "…" : chars.join("");
+}
+
 function jobItem({ dir, meta: m }, flat = false) {
   const [prefix, icon, color] = icons[m.status] || ["?", "question"];
   const item = new TreeItem(prefix + " " + (m.label || m.job_id), vscode.TreeItemCollapsibleState.Collapsed);
@@ -130,11 +139,12 @@ function jobItem({ dir, meta: m }, flat = false) {
   item.meta = m;
   item.contextValue = m.status === "running" ? "codexJobRunning" : "codexJob";
   item.iconPath = new ThemeIcon(icon, color ? new ThemeColor(color) : undefined);
-  const origin = flat && `[${workspaceName(m)} · ${(m.coordinator_id || "legacy").slice(0, 16)}]`;
+  const session = m.coordinator_name?.trim() || m.coordinator_id?.slice(0, 8) || "earlier";
+  const origin = flat && `[${compactLabel(workspaceName(m))} · ${compactLabel(session)}]`;
   item.description = [origin, duration(m), (m.current_activity || m.status).slice(0, 65), tokens(m)]
     .filter(Boolean).join(" · ");
   const tooltip = new vscode.MarkdownString();
-  for (const key of ["status", "job_id", "coordinator_id", "session_id", "cwd", "sandbox", "prompt_preview",
+  for (const key of ["status", "job_id", "coordinator_id", "coordinator_name", "session_id", "cwd", "sandbox", "prompt_preview",
     "current_activity", "stats", "usage", "error", "warnings"]) {
     const value = m[key];
     if (value == null || (Array.isArray(value) && !value.length)) continue;
@@ -184,7 +194,9 @@ async function children(job) {
   const m = job.meta;
   const items = [];
   for (const [name, value] of [
-    ["Workspace", m.cwd || "Unknown"], ["Main Session", m.coordinator_id || "legacy"],
+    ["Workspace", m.cwd || "Unknown"],
+    ["Main Session", m.coordinator_name ? `${m.coordinator_name} (${m.coordinator_id})` :
+      (m.coordinator_id || "Earlier (unlabeled)")],
     ["Status", m.status], ["Activity", m.current_activity || "—"],
     ["Codex Session", m.session_id || "—"], ["Tokens", tokens(m) || "—"],
   ]) {
