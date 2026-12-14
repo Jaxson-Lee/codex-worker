@@ -15,6 +15,13 @@
 | `codex_result` | 获取完整最终输出与改动摘要，支持 `wait_seconds`（0–120s）等待短任务完成 |
 | `codex_cancel` | 干净终止运行中的任务及其整个子进程树（Windows / macOS / Linux 均适配） |
 
+## 防上下文爆炸护栏
+
+为避免工具返回撑爆主智能体上下文，本插件内置了上下文预算保护：
+- **硬截断 + 原始文件落盘**：`codex_result` 的 `final_message`（默认上限 6,000 字符）、`codex_logs`（默认上限 6,000 字符，单行截断防巨型 stdout）以及 `git_summary` 超长时会自动截断，并附带完整本地路径（`final_message_file` / `log_file`）供按需切片读取。
+- **状态查询默认瘦身**：`codex_status` 默认 `include_git_diff_stat: false`，所有工具返回使用紧凑 JSON 序列化。
+- **省额度协作纪律**：[SKILL.md](./skills/codex-worker/SKILL.md) 明确约束主智能体只派重活、不替 Codex 预读大段源码、禁止高频轮询。
+
 ## 环境要求
 
 - **Node.js >= 20**（零外部 npm 依赖，无需 `npm install`）

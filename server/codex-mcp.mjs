@@ -27,7 +27,13 @@ import { promisify } from "node:util";
 const execFileAsync = promisify(execFile);
 
 const SERVER_NAME = "codex-worker";
-const SERVER_VERSION = "1.0.0";
+const SERVER_VERSION = "1.1.0";
+const DEFAULT_MAX_LOG_CHARS = 6000;
+const MAX_LOG_CHARS_LIMIT = 20000;
+const DEFAULT_MAX_RESULT_CHARS = 6000;
+const MAX_RESULT_CHARS_LIMIT = 30000;
+const DEFAULT_MAX_DIFF_STAT_CHARS = 2000;
+const DEFAULT_MAX_STDERR_CHARS = 1500;
 const SUPPORTED_PROTOCOL_VERSIONS = new Set([
   "2025-06-18",
   "2025-03-26",
@@ -135,6 +141,53 @@ function truncate(str, maxLen = 200) {
   return `${s.slice(0, maxLen - 3)}...`;
 }
 
+function truncateBlock(str, maxChars) {
+  if (str == null) return { text: "", truncated: false, total_chars: 0 };
+  const s = String(str);
+  if (s.length <= maxChars) {
+    return { text: s, truncated: false, total_chars: s.length };
+  }
+  const omitted = s.length - maxChars;
+  return {
+    text: `${s.slice(0, maxChars)}\n...[truncated ${omitted} chars]`,
+    truncated: true,
+    total_chars: s.length,
+  };
+}
+
+function capLinesByBudget(lines, perLineMax, totalMaxChars) {
+  let truncated = false;
+  const trimmed = lines.map((line) => {
+    const s = String(line);
+    if (s.length > perLineMax) {
+      truncated = true;
+      return `${s.slice(0, perLineMax - 3)}...`;
+    }
+    return s;
+  });
+
+  // Keep the most recent lines that fit within totalMaxChars
+  const kept = [];
+  let used = 0;
+  for (let i = trimmed.length - 1; i >= 0; i -= 1) {
+    const line = trimmed[i];
+    const cost = line.length + 1;
+    if (kept.length > 0 && used + cost > totalMaxChars) {
+      truncated = true;
+      break;
+    }
+    if (kept.length === 0 && cost > totalMaxChars) {
+      kept.push(`${line.slice(0, Math.max(20, totalMaxChars - 3))}...`);
+      truncated = true;
+      break;
+    }
+    kept.push(line);
+    used += cost;
+  }
+  kept.reverse();
+  return { lines: kept, truncated };
+}
+
 function generateJobId(label) {
   const now = new Date();
   const pad = (n) => String(n).padStart(2, "0");
@@ -211,13 +264,23 @@ async function getGitSummary(cwd) {
         maxBuffer: 1024 * 1024,
       }),
     ]);
+    const allStatusLines = statusOut
+      .split(/\r?\n/)
+      .map((l) => l.trimEnd())
+      .filter(Boolean);
+    const maxStatusLines = 30;
+    const diffTrimmed = diffStatOut.trim();
+    const diffCapped = truncateBlock(diffTrimmed, DEFAULT_MAX_DIFF_STAT_CHARS);
     return {
-      status_lines: statusOut
-        .split(/\r?\n/)
-        .map((l) => l.trimEnd())
-        .filter(Boolean)
-        .slice(0, 50),
-      diff_stat: diffStatOut.trim(),
+      status_lines: allStatusLines.slice(0, maxStatusLines),
+      ...(allStatusLines.length > maxStatusLines
+        ? {
+            status_total_lines: allStatusLines.length,
+            status_truncated: true,
+          }
+        : {}),
+      diff_stat: diffCapped.text,
+      ...(diffCapped.truncated ? { diff_stat_truncated: true } : {}),
     };
   } catch {
     return null;
@@ -1131,11 +1194,13 @@ async function handleCodexStatus(args) {
     const startMs = Date.parse(meta.started_at);
     const endMs = meta.finished_at ? Date.parse(meta.finished_at) : Date.now();
     const recent = active
-      ? active.recentTimeline.slice(-8)
-      : readTimeline(jobId).slice(-8);
+      ? active.recentTimeline.slice(-6)
+      : readTimeline(jobId).slice(-6);
 
-    const includeGit = args.include_git_diff_stat !== false;
+    // Default false to keep status checks lean and prevent repeated diff bloat in context
+    const includeGit = args.include_git_diff_stat === true;
     const git = includeGit ? await getGitSummary(meta.cwd) : null;
+    const touched = Array.isArray(meta.files_touched) ? meta.files_touched : [];
 
     return {
       job_id: meta.job_id,
@@ -1156,12 +1221,13 @@ async function handleCodexStatus(args) {
       warnings: meta.warnings || [],
       stats: meta.stats,
       usage: meta.usage,
-      files_touched: meta.files_touched,
+      files_touched: touched.slice(0, 30),
+      ...(touched.length > 30 ? { files_touched_total: touched.length } : {}),
       recent_steps: recent.map(
         (e) => `[${shortTime(e.ts)}] ${e.kind}: ${e.summary}`
       ),
       last_message_preview: meta.last_message_preview,
-      git_summary: git,
+      ...(git ? { git_summary: git } : {}),
     };
   }
 
@@ -1224,6 +1290,10 @@ async function handleCodexLogs(args) {
   const mode = args.mode || "timeline";
   const tail = Math.max(1, Math.min(Number(args.tail || 30), 200));
   const offset = args.offset != null ? Math.max(0, Number(args.offset)) : null;
+  const maxChars = Math.max(
+    500,
+    Math.min(Number(args.max_chars || DEFAULT_MAX_LOG_CHARS), MAX_LOG_CHARS_LIMIT)
+  );
 
   if (mode === "timeline") {
     const entries = readTimeline(jobId);
@@ -1231,16 +1301,21 @@ async function handleCodexLogs(args) {
       offset != null
         ? entries.slice(offset, offset + tail)
         : entries.slice(-tail);
+    const formatted = slice.map((e) => {
+      const base = `#${e.seq} [${shortTime(e.ts)}] ${e.kind}: ${e.summary}`;
+      return e.detail ? `${base}\n    > ${e.detail}` : base;
+    });
+    const capped = capLinesByBudget(formatted, 600, maxChars);
     return {
       job_id: jobId,
       status: meta.status,
       mode: "timeline",
       total_entries: entries.length,
-      returned: slice.length,
-      lines: slice.map((e) => {
-        const base = `#${e.seq} [${shortTime(e.ts)}] ${e.kind}: ${e.summary}`;
-        return e.detail ? `${base}\n    > ${e.detail}` : base;
-      }),
+      returned: capped.lines.length,
+      ...(capped.truncated
+        ? { truncated: true, log_file: path.join(dir, "timeline.jsonl") }
+        : {}),
+      lines: capped.lines,
     };
   }
 
@@ -1274,14 +1349,17 @@ async function handleCodexLogs(args) {
     offset != null
       ? allLines.slice(offset, offset + tail)
       : allLines.slice(-tail);
+  const perLineMax = mode === "raw" ? 600 : 500;
+  const capped = capLinesByBudget(slice, perLineMax, maxChars);
 
   return {
     job_id: jobId,
     status: meta.status,
     mode,
     total_lines: allLines.length,
-    returned: slice.length,
-    lines: slice,
+    returned: capped.lines.length,
+    ...(capped.truncated ? { truncated: true, log_file: targetFile } : {}),
+    lines: capped.lines,
   };
 }
 
@@ -1302,30 +1380,42 @@ async function handleCodexResult(args) {
   const meta = active ? active.meta : readMeta(jobId);
   if (!meta) throw new Error(`Job not found: ${jobId}`);
 
+  const maxMessageChars = Math.max(
+    500,
+    Math.min(
+      Number(args.max_message_chars || DEFAULT_MAX_RESULT_CHARS),
+      MAX_RESULT_CHARS_LIMIT
+    )
+  );
   const dir = jobDirOf(jobId);
   const lastMsgPath = path.join(dir, "last-message.md");
-  let finalMessage = "";
+  let finalMessageRaw = "";
   if (fs.existsSync(lastMsgPath)) {
-    finalMessage = fs.readFileSync(lastMsgPath, "utf8").trim();
+    finalMessageRaw = fs.readFileSync(lastMsgPath, "utf8").trim();
   }
-  if (!finalMessage && active?.assistantMessages?.length) {
-    finalMessage = active.assistantMessages.join("\n\n").trim();
+  if (!finalMessageRaw && active?.assistantMessages?.length) {
+    finalMessageRaw = active.assistantMessages.join("\n\n").trim();
   }
+  const msgCapped = truncateBlock(finalMessageRaw, maxMessageChars);
 
-  let stderrTail = "";
+  let stderrCapped = null;
   const stderrPath = path.join(dir, "stderr.log");
   if (meta.status === "failed" && fs.existsSync(stderrPath)) {
     const lines = fs
       .readFileSync(stderrPath, "utf8")
       .split(/\r?\n/)
       .filter(Boolean);
-    stderrTail = lines.slice(-20).join("\n");
+    stderrCapped = truncateBlock(
+      lines.slice(-20).join("\n"),
+      DEFAULT_MAX_STDERR_CHARS
+    );
   }
 
   const startMs = Date.parse(meta.started_at);
   const endMs = meta.finished_at ? Date.parse(meta.finished_at) : Date.now();
   const includeGit = args.include_git_diff_stat !== false;
   const git = includeGit ? await getGitSummary(meta.cwd) : null;
+  const touched = Array.isArray(meta.files_touched) ? meta.files_touched : [];
 
   return {
     job_id: meta.job_id,
@@ -1339,10 +1429,23 @@ async function handleCodexResult(args) {
     warnings: meta.warnings || [],
     usage: meta.usage,
     stats: meta.stats,
-    files_touched: meta.files_touched,
-    final_message: finalMessage || null,
-    stderr_tail: stderrTail || null,
-    git_summary: git,
+    files_touched: touched.slice(0, 40),
+    ...(touched.length > 40 ? { files_touched_total: touched.length } : {}),
+    final_message: msgCapped.text || null,
+    ...(msgCapped.truncated
+      ? {
+          final_message_truncated: true,
+          final_message_total_chars: msgCapped.total_chars,
+          final_message_file: fs.existsSync(lastMsgPath) ? lastMsgPath : null,
+        }
+      : {}),
+    ...(stderrCapped && stderrCapped.text
+      ? {
+          stderr_tail: stderrCapped.text,
+          ...(stderrCapped.truncated ? { stderr_file: stderrPath } : {}),
+        }
+      : {}),
+    ...(git ? { git_summary: git } : {}),
     ...(meta.status === "running"
       ? {
           note: "Job is still running. Call codex_status / codex_logs, or codex_result again with wait_seconds.",
@@ -1560,8 +1663,9 @@ const TOOLS = [
         },
         include_git_diff_stat: {
           type: "boolean",
-          default: true,
-          description: "Include `git status -s` and `git diff --stat` when inspecting a single job.",
+          default: false,
+          description:
+            "Include capped `git status -s` and `git diff --stat` when inspecting a single job (default false to keep status responses lightweight).",
         },
       },
     },
@@ -1592,6 +1696,12 @@ const TOOLS = [
           type: "number",
           description: "Optional 0-based start index instead of tailing from the end.",
         },
+        max_chars: {
+          type: "number",
+          default: 6000,
+          description:
+            "Hard character budget for returned log output (500-20000). Truncated responses include `log_file` for selective disk reading.",
+        },
       },
       required: ["job_id"],
     },
@@ -1615,7 +1725,13 @@ const TOOLS = [
         include_git_diff_stat: {
           type: "boolean",
           default: true,
-          description: "Include `git status -s` and `git diff --stat` in the response.",
+          description: "Include capped `git status -s` and `git diff --stat` in the response.",
+        },
+        max_message_chars: {
+          type: "number",
+          default: 6000,
+          description:
+            "Hard character budget for `final_message` (500-30000). When exceeded, `final_message_file` points to the complete output on disk.",
         },
       },
       required: ["job_id"],
@@ -1734,7 +1850,7 @@ async function handleMessage(msg) {
           content: [
             {
               type: "text",
-              text: JSON.stringify(result, null, 2),
+              text: JSON.stringify(result),
             },
           ],
         });
@@ -1744,13 +1860,9 @@ async function handleMessage(msg) {
           content: [
             {
               type: "text",
-              text: JSON.stringify(
-                {
-                  error: toolErr?.message || String(toolErr),
-                },
-                null,
-                2
-              ),
+              text: JSON.stringify({
+                error: toolErr?.message || String(toolErr),
+              }),
             },
           ],
         });
