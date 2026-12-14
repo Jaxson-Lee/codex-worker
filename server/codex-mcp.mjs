@@ -27,7 +27,21 @@ import { promisify } from "node:util";
 const execFileAsync = promisify(execFile);
 
 const SERVER_NAME = "codex-worker";
-const SERVER_VERSION = "1.2.0";
+const SERVER_VERSION = "1.3.0";
+const COORDINATOR_STARTED_AT = nowIso();
+const COORDINATOR_PID = process.ppid || process.pid;
+const COORDINATOR_ID = (
+  process.env.ANTIGRAVITY_CONVERSATION_ID?.trim() ||
+  process.env.AGY_CONVERSATION_ID?.trim() ||
+  process.env.CODEX_COORDINATOR_ID?.trim()
+)?.slice(0, 32) || `agy-${new Date(COORDINATOR_STARTED_AT).toTimeString().slice(0, 5).replace(":", "")}-${crypto.randomBytes(2).toString("hex")}`;
+
+function jobOrigin(meta) {
+  return {
+    coordinator_id: meta.coordinator_id || null,
+    workspace_name: meta.workspace_name || path.basename(meta.cwd || "") || meta.cwd || null,
+  };
+}
 const DEFAULT_MAX_LOG_CHARS = 6000;
 const MAX_LOG_CHARS_LIMIT = 20000;
 const DEFAULT_MAX_RESULT_CHARS = 6000;
@@ -621,6 +635,10 @@ function spawnCodexJob({
 
   const meta = {
     job_id: jobId,
+    coordinator_id: COORDINATOR_ID,
+    coordinator_pid: COORDINATOR_PID,
+    coordinator_started_at: COORDINATOR_STARTED_AT,
+    workspace_name: path.basename(path.resolve(cwd)) || path.resolve(cwd),
     mode,
     label: label || null,
     status: "running",
@@ -1019,6 +1037,7 @@ async function handleCodexStart(args) {
     status: job.meta.status,
     pid: job.meta.pid,
     cwd: job.meta.cwd,
+    ...jobOrigin(job.meta),
     sandbox: job.meta.sandbox,
     label: job.meta.label,
     started_at: job.meta.started_at,
@@ -1108,6 +1127,7 @@ async function handleCodexReview(args) {
     status: job.meta.status,
     pid: job.meta.pid,
     cwd: job.meta.cwd,
+    ...jobOrigin(job.meta),
     scope,
     started_at: job.meta.started_at,
     log_dir: job.meta.log_dir,
@@ -1185,6 +1205,7 @@ async function handleCodexResume(args) {
     status: job.meta.status,
     pid: job.meta.pid,
     cwd: job.meta.cwd,
+    ...jobOrigin(job.meta),
     started_at: job.meta.started_at,
     log_dir: job.meta.log_dir,
   };
@@ -1214,6 +1235,7 @@ async function handleCodexStatus(args) {
 
     return {
       job_id: meta.job_id,
+      ...jobOrigin(meta),
       label: meta.label,
       mode: meta.mode,
       status: meta.status,
@@ -1275,6 +1297,7 @@ async function handleCodexStatus(args) {
       const endMs = m.finished_at ? Date.parse(m.finished_at) : Date.now();
       return {
         job_id: m.job_id,
+        ...jobOrigin(m),
         label: m.label,
         mode: m.mode,
         status: m.status,

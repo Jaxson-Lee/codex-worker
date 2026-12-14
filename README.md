@@ -54,7 +54,7 @@ agy plugin validate ~/.gemini/config/plugins/codex-worker --strict
 git -C ~/.gemini/config/plugins/codex-worker pull
 ```
 
-## VS Code 实时监控（v1.2.0）
+## VS Code 实时监控（v1.3.0）
 
 在仓库根目录运行以下命令之一，将扩展链接到编辑器，然后重新加载窗口。无需 `npm install`，以后执行 `git pull` 并重载窗口即可更新。
 
@@ -62,6 +62,10 @@ git -C ~/.gemini/config/plugins/codex-worker pull
 - macOS / Linux `sh ./vscode-extension/install.sh --target vscode`
 
 目标可选 `vscode`（默认）、`antigravity`、`cursor` 或 `all`。点击左下角的 Codex 状态栏，在 **Codex Workers** 侧栏查看运行中的任务、耗时、用量和最近步骤，追踪实时日志、打开结果、查看文件差异或取消任务。任务完成或失败时会弹出通知。
+
+v1.3.0 默认按 **工作区 → agy 主会话 → 任务** 分组，★ 标出当前工作区，旧任务归入 Legacy Session。运行中的任务会点亮所在分组，活动栏显示运行数量，状态栏高亮并可悬停查看进度。彩色图标和前缀区分运行、完成、失败、取消和中断。侧栏工具栏可切换平铺视图（`codexWorker.groupBy`）或仅显示当前工作区（`codexWorker.onlyCurrentWorkspace`）。
+
+从旧版升级时，请为已安装的编辑器重新运行一次安装脚本。脚本会清理指向本扩展的旧版本链接，改用固定目录名 `jaxson-lee.codex-worker-monitor`。
 
 扩展默认每 1.5 秒读取一次任务目录。若 MCP 单独设置了环境变量，请将编辑器的 `codexWorker.jobsDir` 指向同一目录。还可通过 `codexWorker.pollIntervalMs`、`codexWorker.maxJobs` 和 `codexWorker.notifyOnComplete` 调整刷新间隔、显示数量和通知。
 

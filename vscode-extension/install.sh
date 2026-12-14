@@ -18,12 +18,19 @@ src=$(CDPATH= cd -P "$(dirname "$0")" && pwd)
 for editor do
   directory="$HOME/.$editor/extensions"
   mkdir -p "$directory"
-  link="$directory/jaxson-lee.codex-worker-monitor-1.2.0"
-  if [ -L "$link" ] && [ "$(readlink "$link")" = "$src" ]; then continue; fi
-  if [ -e "$link" ] || [ -L "$link" ]; then
+  link="$directory/jaxson-lee.codex-worker-monitor"
+  if [ -L "$link" ] && [ "$(CDPATH= cd -P "$link" && pwd)" = "$src" ]; then
+    :
+  elif [ -e "$link" ] || [ -L "$link" ]; then
     echo "Destination already exists: $link" >&2
     exit 1
+  else
+    ln -s "$src" "$link"
+    echo "$link -> $src"
   fi
-  ln -s "$src" "$link"
-  echo "$link -> $src"
+  for old in "$link"-*; do
+    if [ -L "$old" ] && [ "$(CDPATH= cd -P "$old" && pwd)" = "$src" ]; then
+      unlink "$old"
+    fi
+  done
 done

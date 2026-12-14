@@ -7,12 +7,22 @@ $editors = if ($Target -eq 'all') { 'vscode', 'antigravity', 'cursor' } else { $
 foreach ($editor in $editors) {
     $directory = Join-Path $HOME ".$editor/extensions"
     New-Item -ItemType Directory -Path $directory -Force | Out-Null
-    $link = Join-Path $directory 'jaxson-lee.codex-worker-monitor-1.2.0'
+    $name = 'jaxson-lee.codex-worker-monitor'
+    $link = Join-Path $directory $name
     $existing = Get-Item -LiteralPath $link -Force -ErrorAction SilentlyContinue
     if ($existing) {
-        if ($existing.LinkType -eq 'Junction' -and ($existing.Target -contains $PSScriptRoot)) { continue }
-        throw "Destination already exists: $link"
+        if ($existing.LinkType -notin 'Junction', 'SymbolicLink' -or
+            $existing.Target -notcontains $PSScriptRoot) {
+            throw "Destination already exists: $link"
+        }
+    } else {
+        New-Item -ItemType Junction -Path $link -Target $PSScriptRoot | Out-Null
+        Write-Output "$link -> $PSScriptRoot"
     }
-    New-Item -ItemType Junction -Path $link -Target $PSScriptRoot | Out-Null
-    Write-Output "$link -> $PSScriptRoot"
+    foreach ($old in Get-ChildItem -LiteralPath $directory -Filter "$name-*" -Directory -Force) {
+        if ($old.LinkType -in 'Junction', 'SymbolicLink' -and
+            $old.Target -contains $PSScriptRoot) {
+            $old.Delete()
+        }
+    }
 }

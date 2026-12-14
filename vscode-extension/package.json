@@ -2,7 +2,7 @@
   "name": "codex-worker-monitor",
   "displayName": "Codex Worker Monitor",
   "publisher": "jaxson-lee",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "engines": {
     "vscode": "^1.85.0"
   },
@@ -54,6 +54,20 @@
           "default": 30,
           "description": "Maximum jobs shown in the tree.",
           "minimum": 1
+        },
+        "codexWorker.groupBy": {
+          "type": "string",
+          "enum": [
+            "workspace-session",
+            "flat"
+          ],
+          "default": "workspace-session",
+          "description": "Group workers by workspace and main session, or show a flat list."
+        },
+        "codexWorker.onlyCurrentWorkspace": {
+          "type": "boolean",
+          "default": false,
+          "description": "Only show workers belonging to currently open VS Code workspace folders."
         }
       }
     },
@@ -112,6 +126,18 @@
         "title": "Open Jobs Directory",
         "category": "Codex Worker",
         "icon": "$(folder-opened)"
+      },
+      {
+        "command": "codexWorker.toggleGroupBy",
+        "title": "Toggle Workspace and Session Grouping",
+        "category": "Codex Worker",
+        "icon": "$(list-tree)"
+      },
+      {
+        "command": "codexWorker.toggleWorkspaceFilter",
+        "title": "Toggle Current Workspace Only",
+        "category": "Codex Worker",
+        "icon": "$(filter)"
       }
     ],
     "menus": {
@@ -123,6 +149,16 @@
         },
         {
           "command": "codexWorker.openJobsDir",
+          "when": "view == codexWorker.jobsView",
+          "group": "navigation"
+        },
+        {
+          "command": "codexWorker.toggleGroupBy",
+          "when": "view == codexWorker.jobsView",
+          "group": "navigation"
+        },
+        {
+          "command": "codexWorker.toggleWorkspaceFilter",
           "when": "view == codexWorker.jobsView",
           "group": "navigation"
         }
