@@ -27,7 +27,7 @@ import { promisify } from "node:util";
 const execFileAsync = promisify(execFile);
 
 const SERVER_NAME = "codex-worker";
-const SERVER_VERSION = "1.1.0";
+const SERVER_VERSION = "1.2.0";
 const DEFAULT_MAX_LOG_CHARS = 6000;
 const MAX_LOG_CHARS_LIMIT = 20000;
 const DEFAULT_MAX_RESULT_CHARS = 6000;
@@ -373,30 +373,28 @@ function reconcilePersistedJobsOnStartup() {
 
 reconcilePersistedJobsOnStartup();
 
+function appendTimeline(job, kind, summary, detail) {
+  const entry = {
+    seq: ++job.meta.stats.events,
+    ts: nowIso(),
+    kind,
+    summary,
+    ...(detail ? { detail } : {}),
+  };
+  appendLine(job.paths.timeline, JSON.stringify(entry));
+  job.recentTimeline.push(entry);
+  if (job.recentTimeline.length > 15) job.recentTimeline.shift();
+  for (const listener of job.listeners) listener(entry);
+}
+
 /**
  * Parse a Codex `--json` event into zero or more human-readable timeline entries
  * and update job metadata in place.
  */
 function processCodexEvent(job, event) {
   const meta = job.meta;
-  const ts = nowIso();
   const type = event?.type || "unknown";
-
-  const pushTimeline = (kind, summary, detail) => {
-    meta.stats.events += 1;
-    const entry = {
-      seq: meta.stats.events,
-      ts,
-      kind,
-      summary,
-      ...(detail ? { detail } : {}),
-    };
-    appendLine(job.paths.timeline, JSON.stringify(entry));
-    job.recentTimeline.push(entry);
-    if (job.recentTimeline.length > 15) {
-      job.recentTimeline.shift();
-    }
-  };
+  const pushTimeline = appendTimeline.bind(null, job);
 
   // Session / Thread ID discovery
   if (type === "thread.started" && event.thread_id) {
@@ -666,6 +664,7 @@ function spawnCodexJob({
     paths,
     child: null,
     recentTimeline: [],
+    listeners: new Set(),
     assistantMessages: [],
     donePromise,
     resolveDone,
@@ -714,6 +713,20 @@ function spawnCodexJob({
   }, 1000);
   flushTimer.unref();
 
+  const marker = path.join(dir, "cancel.requested");
+  const cancelTimer = setInterval(() => {
+    if (job.cancelRequested || !fs.existsSync(marker)) return;
+    job.cancelRequested = true;
+    try { fs.unlinkSync(marker); } catch {}
+    try {
+      appendTimeline(job, "CANCEL", "Cancellation requested externally");
+    } catch (err) {
+      meta.warnings.push(`Cannot log cancellation: ${err.message}`);
+    }
+    void killProcessTree(meta.pid);
+  }, 500);
+  cancelTimer.unref();
+
   // Stream stdout (JSONL events)
   const rlOut = readline.createInterface({
     input: child.stdout,
@@ -728,16 +741,7 @@ function spawnCodexJob({
       processCodexEvent(job, event);
     } catch {
       // Non-JSON line on stdout; still record in timeline
-      meta.stats.events += 1;
-      const entry = {
-        seq: meta.stats.events,
-        ts: nowIso(),
-        kind: "STDOUT",
-        summary: truncate(trimmed, 240),
-      };
-      appendLine(paths.timeline, JSON.stringify(entry));
-      job.recentTimeline.push(entry);
-      if (job.recentTimeline.length > 15) job.recentTimeline.shift();
+      appendTimeline(job, "STDOUT", truncate(trimmed, 240));
     }
     job.metaDirty = true;
   });
@@ -755,7 +759,13 @@ function spawnCodexJob({
 
   const finalize = (exitCode, signal, spawnErr) => {
     clearInterval(flushTimer);
+    clearInterval(cancelTimer);
     if (meta.finished_at) return; // already finalized
+
+    if (!job.cancelRequested && fs.existsSync(marker)) {
+      job.cancelRequested = true;
+      try { fs.unlinkSync(marker); } catch {}
+    }
 
     meta.finished_at = nowIso();
     meta.exit_code = exitCode;
@@ -1363,7 +1373,7 @@ async function handleCodexLogs(args) {
   };
 }
 
-async function handleCodexResult(args) {
+async function handleCodexResult(args, progressToken) {
   const jobId = args?.job_id;
   if (!jobId) throw new Error("`job_id` is required.");
 
@@ -1371,10 +1381,26 @@ async function handleCodexResult(args) {
   const active = activeJobs.get(jobId);
 
   if (active && active.meta.status === "running" && waitSeconds > 0) {
-    await Promise.race([
-      active.donePromise,
-      new Promise((r) => setTimeout(r, waitSeconds * 1000)),
-    ]);
+    const notify = (entry) => sendJson({
+      jsonrpc: "2.0",
+      method: "notifications/progress",
+      params: {
+        progressToken,
+        progress: entry.seq,
+        message: `[${entry.kind}] ${entry.summary}`,
+      },
+    });
+    let timer;
+    if (progressToken != null) active.listeners.add(notify);
+    try {
+      await Promise.race([
+        active.donePromise,
+        new Promise((resolve) => { timer = setTimeout(resolve, waitSeconds * 1000); }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+      active.listeners.delete(notify);
+    }
   }
 
   const meta = active ? active.meta : readMeta(jobId);
@@ -1845,7 +1871,7 @@ async function handleMessage(msg) {
         return;
       }
       try {
-        const result = await handler(toolArgs);
+        const result = await handler(toolArgs, params?._meta?.progressToken);
         sendResult(id, {
           content: [
             {

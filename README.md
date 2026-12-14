@@ -54,6 +54,19 @@ agy plugin validate ~/.gemini/config/plugins/codex-worker --strict
 git -C ~/.gemini/config/plugins/codex-worker pull
 ```
 
+## VS Code 实时监控（v1.2.0）
+
+在仓库根目录运行以下命令之一，将扩展链接到编辑器，然后重新加载窗口。无需 `npm install`，以后执行 `git pull` 并重载窗口即可更新。
+
+- Windows（PowerShell）`powershell -ExecutionPolicy Bypass -File ./vscode-extension/install.ps1 -Target vscode`
+- macOS / Linux `sh ./vscode-extension/install.sh --target vscode`
+
+目标可选 `vscode`（默认）、`antigravity`、`cursor` 或 `all`。点击左下角的 Codex 状态栏，在 **Codex Workers** 侧栏查看运行中的任务、耗时、用量和最近步骤，追踪实时日志、打开结果、查看文件差异或取消任务。任务完成或失败时会弹出通知。
+
+扩展默认每 1.5 秒读取一次任务目录。若 MCP 单独设置了环境变量，请将编辑器的 `codexWorker.jobsDir` 指向同一目录。还可通过 `codexWorker.pollIntervalMs`、`codexWorker.maxJobs` 和 `codexWorker.notifyOnComplete` 调整刷新间隔、显示数量和通知。
+
+MCP 客户端调用 `codex_result` 时，在 `params.arguments` 中设置正数 `wait_seconds`，并提供 `params._meta.progressToken`。等待期间，当前服务器为该任务的每条新增时间线记录发送 `notifications/progress`，携带原令牌、事件序号和摘要。等待结束后停止发送。
+
 ## 可选环境变量
 
 默认情况下插件会自动发现本机 `codex` 可执行文件、读取 `~/.codex` 并将任务日志持久化到 `~/.gemini/codex-worker-jobs/`。如有特殊路径，可在 `mcp_config.json` 的 `env` 或系统环境变量中覆盖：
@@ -73,6 +86,7 @@ codex-worker/
 ├── skills/
 │   └── codex-worker/
 │       └── SKILL.md            # 主智能体与 Codex 的分工编排手册
+├── vscode-extension/           # 零依赖实时监控扩展及链接脚本
 └── server/
     └── codex-mcp.mjs           # 零依赖 Node.js MCP Server（JSON-RPC 2.0 over stdio）
 ```

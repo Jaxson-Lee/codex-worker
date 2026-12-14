@@ -1,0 +1,214 @@
+{
+  "name": "codex-worker-monitor",
+  "displayName": "Codex Worker Monitor",
+  "publisher": "jaxson-lee",
+  "version": "1.2.0",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "main": "./extension.js",
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "codexWorker",
+          "title": "Codex Workers",
+          "icon": "media/codex-icon.svg"
+        }
+      ]
+    },
+    "views": {
+      "codexWorker": [
+        {
+          "id": "codexWorker.jobsView",
+          "name": "Workers"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "Codex Worker",
+      "properties": {
+        "codexWorker.jobsDir": {
+          "type": "string",
+          "default": "",
+          "description": "Job directory. Defaults to CODEX_WORKER_JOBS_DIR or ~/.gemini/codex-worker-jobs.",
+          "scope": "machine"
+        },
+        "codexWorker.pollIntervalMs": {
+          "type": "number",
+          "default": 1500,
+          "description": "Refresh interval in milliseconds.",
+          "minimum": 500,
+          "maximum": 10000
+        },
+        "codexWorker.notifyOnComplete": {
+          "type": "boolean",
+          "default": true,
+          "description": "Notify when a worker completes or fails."
+        },
+        "codexWorker.maxJobs": {
+          "type": "number",
+          "default": 30,
+          "description": "Maximum jobs shown in the tree.",
+          "minimum": 1
+        }
+      }
+    },
+    "commands": [
+      {
+        "command": "codexWorker.refresh",
+        "title": "Refresh",
+        "category": "Codex Worker",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "codexWorker.reveal",
+        "title": "Show Workers",
+        "category": "Codex Worker"
+      },
+      {
+        "command": "codexWorker.openLogs",
+        "title": "View Logs",
+        "category": "Codex Worker",
+        "icon": "$(output)"
+      },
+      {
+        "command": "codexWorker.openResult",
+        "title": "Open Result",
+        "category": "Codex Worker"
+      },
+      {
+        "command": "codexWorker.cancelJob",
+        "title": "Cancel Job",
+        "category": "Codex Worker",
+        "icon": "$(stop-circle)"
+      },
+      {
+        "command": "codexWorker.copyJobId",
+        "title": "Copy Job ID",
+        "category": "Codex Worker"
+      },
+      {
+        "command": "codexWorker.copySessionId",
+        "title": "Copy Session ID",
+        "category": "Codex Worker"
+      },
+      {
+        "command": "codexWorker.openFile",
+        "title": "Open File",
+        "category": "Codex Worker"
+      },
+      {
+        "command": "codexWorker.openDiff",
+        "title": "Open Diff",
+        "category": "Codex Worker",
+        "icon": "$(diff)"
+      },
+      {
+        "command": "codexWorker.openJobsDir",
+        "title": "Open Jobs Directory",
+        "category": "Codex Worker",
+        "icon": "$(folder-opened)"
+      }
+    ],
+    "menus": {
+      "view/title": [
+        {
+          "command": "codexWorker.refresh",
+          "when": "view == codexWorker.jobsView",
+          "group": "navigation"
+        },
+        {
+          "command": "codexWorker.openJobsDir",
+          "when": "view == codexWorker.jobsView",
+          "group": "navigation"
+        }
+      ],
+      "view/item/context": [
+        {
+          "command": "codexWorker.openLogs",
+          "when": "viewItem == codexJob || viewItem == codexJobRunning",
+          "group": "inline"
+        },
+        {
+          "command": "codexWorker.openLogs",
+          "when": "viewItem == codexJob || viewItem == codexJobRunning",
+          "group": "navigation"
+        },
+        {
+          "command": "codexWorker.openResult",
+          "when": "viewItem == codexJob || viewItem == codexJobRunning",
+          "group": "navigation"
+        },
+        {
+          "command": "codexWorker.cancelJob",
+          "when": "viewItem == codexJobRunning",
+          "group": "inline"
+        },
+        {
+          "command": "codexWorker.cancelJob",
+          "when": "viewItem == codexJobRunning",
+          "group": "navigation"
+        },
+        {
+          "command": "codexWorker.copyJobId",
+          "when": "viewItem == codexJob || viewItem == codexJobRunning",
+          "group": "navigation"
+        },
+        {
+          "command": "codexWorker.copySessionId",
+          "when": "viewItem == codexJob || viewItem == codexJobRunning",
+          "group": "navigation"
+        },
+        {
+          "command": "codexWorker.openFile",
+          "when": "viewItem == codexFile",
+          "group": "navigation"
+        },
+        {
+          "command": "codexWorker.openDiff",
+          "when": "viewItem == codexFile",
+          "group": "inline"
+        },
+        {
+          "command": "codexWorker.openDiff",
+          "when": "viewItem == codexFile",
+          "group": "navigation"
+        }
+      ],
+      "commandPalette": [
+        {
+          "command": "codexWorker.openLogs",
+          "when": "false"
+        },
+        {
+          "command": "codexWorker.openResult",
+          "when": "false"
+        },
+        {
+          "command": "codexWorker.cancelJob",
+          "when": "false"
+        },
+        {
+          "command": "codexWorker.copyJobId",
+          "when": "false"
+        },
+        {
+          "command": "codexWorker.copySessionId",
+          "when": "false"
+        },
+        {
+          "command": "codexWorker.openFile",
+          "when": "false"
+        },
+        {
+          "command": "codexWorker.openDiff",
+          "when": "false"
+        }
+      ]
+    }
+  }
+}
