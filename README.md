@@ -28,14 +28,14 @@
 ### Windows (PowerShell)
 ```powershell
 New-Item -ItemType Directory -Force "$env:USERPROFILE\.gemini\config\plugins" | Out-Null
-git clone <你的GitHub仓库地址> "$env:USERPROFILE\.gemini\config\plugins\codex-worker"
+git clone https://github.com/Jaxson-Lee/codex-worker.git "$env:USERPROFILE\.gemini\config\plugins\codex-worker"
 agy plugin validate "$env:USERPROFILE\.gemini\config\plugins\codex-worker" --strict
 ```
 
 ### macOS / Linux
 ```bash
 mkdir -p ~/.gemini/config/plugins
-git clone <你的GitHub仓库地址> ~/.gemini/config/plugins/codex-worker
+git clone https://github.com/Jaxson-Lee/codex-worker.git ~/.gemini/config/plugins/codex-worker
 agy plugin validate ~/.gemini/config/plugins/codex-worker --strict
 ```
 

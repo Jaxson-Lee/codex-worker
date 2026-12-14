@@ -1,5 +1,6 @@
 {
   "name": "codex-worker",
   "version": "1.0.0",
-  "description": "Asynchronous orchestration plugin for local OpenAI Codex CLI with live status, readable timeline logs, resume, review, and cancellation."
+  "description": "Asynchronous orchestration plugin for local OpenAI Codex CLI with live status, readable timeline logs, resume, review, and cancellation.",
+  "repository": "https://github.com/Jaxson-Lee/codex-worker"
 }
