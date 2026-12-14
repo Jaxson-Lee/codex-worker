@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "codex-worker": {
+      "command": "node",
+      "args": [
+        "${PLUGIN_ROOT}/server/codex-mcp.mjs"
+      ]
+    }
+  }
+}
