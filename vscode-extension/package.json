@@ -1,7 +1,7 @@
 {
   "name": "codex-worker-monitor",
   "displayName": "Codex Worker Monitor",
-  "publisher": "jaxson-lee",
+  "publisher": "jaxsonlee1212",
   "version": "1.4.0",
   "description": "Real-time sidebar, status bar, live logs, diff view, and cancellation monitor for codex-worker (Antigravity + OpenAI Codex CLI).",
   "license": "MIT",

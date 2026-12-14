@@ -65,7 +65,7 @@ git -C ~/.gemini/config/plugins/codex-worker pull
 
 侧栏默认按 **工作区 → Antigravity 主会话 → 任务** 分组。主智能体在启动、审查和续聊时传入真实 Conversation ID（`coordinator_id`）和简短标题（`coordinator_name`）。缺少标题时，服务器会尝试异步查询。无会话 ID 的旧任务归入 Earlier Jobs (Unlabeled)。★ 标出当前工作区，活动栏显示运行数量，工具栏可切换平铺视图或仅显示当前工作区。
 
-从旧版升级时，请为已安装的编辑器重新运行一次安装脚本。脚本会清理指向本扩展的旧版本链接，改用固定目录名 `jaxson-lee.codex-worker-monitor`。
+从旧版升级时，请为已安装的编辑器重新运行一次安装脚本。脚本会清理指向本扩展的旧版本链接，改用固定目录名 `jaxsonlee1212.codex-worker-monitor`。
 
 扩展默认每 1.5 秒读取一次任务目录。若 MCP 单独设置了环境变量，请将编辑器的 `codexWorker.jobsDir` 指向同一目录。还可通过 `codexWorker.pollIntervalMs`、`codexWorker.maxJobs` 和 `codexWorker.notifyOnComplete` 调整刷新间隔、显示数量和通知。
 

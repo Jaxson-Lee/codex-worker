@@ -18,7 +18,7 @@ src=$(CDPATH= cd -P "$(dirname "$0")" && pwd)
 for editor do
   directory="$HOME/.$editor/extensions"
   mkdir -p "$directory"
-  link="$directory/jaxson-lee.codex-worker-monitor"
+  link="$directory/jaxsonlee1212.codex-worker-monitor"
   if [ -L "$link" ] && [ "$(CDPATH= cd -P "$link" && pwd)" = "$src" ]; then
     :
   elif [ -e "$link" ] || [ -L "$link" ]; then
@@ -28,7 +28,7 @@ for editor do
     ln -s "$src" "$link"
     echo "$link -> $src"
   fi
-  for old in "$link"-*; do
+  for old in "$link"-* "$directory"/jaxson-lee.codex-worker-monitor*; do
     if [ -L "$old" ] && [ "$(CDPATH= cd -P "$old" && pwd)" = "$src" ]; then
       unlink "$old"
     fi
