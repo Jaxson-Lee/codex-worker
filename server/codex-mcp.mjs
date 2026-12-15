@@ -107,6 +107,30 @@ fs.mkdirSync(JOBS_ROOT, { recursive: true });
 // ---------------------------------------------------------------------------
 // Resolve codex executable (cross-platform: Windows, macOS, Linux)
 // ---------------------------------------------------------------------------
+export function unwrapWindowsCmdShim(cmdPath) {
+  if (!/\.(cmd|bat)$/i.test(cmdPath)) return cmdPath;
+  const dir = path.dirname(cmdPath);
+  const tryFile = (p) => {
+    try {
+      const resolved = path.resolve(p);
+      return fs.existsSync(resolved) && fs.statSync(resolved).isFile() ? resolved : null;
+    } catch {
+      return null;
+    }
+  };
+  try {
+    const content = fs.readFileSync(cmdPath, "utf8");
+    const match = content.match(/"%(?:~?dp0)%?[\\/]+([^"\r\n]+\.(?:[cm]?js|exe))"/i);
+    if (match) {
+      const target = tryFile(path.join(dir, match[1]));
+      if (target) return target;
+    }
+  } catch {
+    // ignore unreadable shim
+  }
+  return tryFile(path.join(dir, "node_modules", "@openai", "codex", "bin", "codex.js")) || cmdPath;
+}
+
 function resolveCodexBinary() {
   const home = os.homedir();
   const candidates = [process.env.CODEX_BIN];
@@ -162,7 +186,7 @@ function resolveCodexBinary() {
     if (!candidate) continue;
     try {
       if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
-        return candidate;
+        return process.platform === "win32" ? unwrapWindowsCmdShim(candidate) : candidate;
       }
     } catch {
       // ignore inaccessible paths
@@ -995,7 +1019,7 @@ function spawnCodexJob({
       messages: 0,
       stderr_lines: 0,
     },
-    command: [CODEX_BIN, ...finalArgs],
+    command: [executable, ...binaryArgs(finalArgs)],
     log_dir: dir,
   };
 

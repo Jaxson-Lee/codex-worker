@@ -198,3 +198,19 @@ test("detached supervisor handles cancellation marker", async () => {
   fs.writeFileSync(path.join(job.log_dir,"cancel.requested"),"");
   assert.equal((await finish(job)).status,"cancelled");
 });
+
+test("unwrapWindowsCmdShim resolves npm/pnpm .cmd shims to underlying script or exe", async () => {
+  const { unwrapWindowsCmdShim } = await import("../server/codex-mcp.mjs");
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), "codex-shim-"));
+  const target = path.join(base, "node_modules", "@openai", "codex", "bin", "codex.js");
+  fs.mkdirSync(path.dirname(target), { recursive: true });
+  fs.writeFileSync(target, "#!/usr/bin/env node\n");
+  const npmCmd = path.join(base, "codex.cmd");
+  fs.writeFileSync(npmCmd, '@ECHO off\r\n"%_prog%"  "%dp0%\\node_modules\\@openai\\codex\\bin\\codex.js" %*\r\n');
+  assert.equal(unwrapWindowsCmdShim(npmCmd), path.resolve(target));
+  const pnpmCmd = path.join(base, "codex-pnpm.cmd");
+  fs.writeFileSync(pnpmCmd, '@ECHO off\r\n"%~dp0\\node_modules\\@openai\\codex\\bin\\codex.js" %*\r\n');
+  assert.equal(unwrapWindowsCmdShim(pnpmCmd), path.resolve(target));
+  assert.equal(unwrapWindowsCmdShim(target), target);
+  fs.rmSync(base, { recursive: true, force: true });
+});
