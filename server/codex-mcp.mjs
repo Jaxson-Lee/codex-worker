@@ -478,15 +478,17 @@ function reconcilePersistedJobsOnStartup() {
   }
 }
 
-reconcilePersistedJobsOnStartup();
+const isServer = process.argv[1] && path.relative(process.argv[1], fileURLToPath(import.meta.url)) === "";
+if (isServer) reconcilePersistedJobsOnStartup();
 
-function appendTimeline(job, kind, summary, detail) {
+function appendTimeline(job, kind, summary, detail, data) {
   const entry = {
     seq: ++job.meta.stats.events,
     ts: nowIso(),
     kind,
     summary,
     ...(detail ? { detail } : {}),
+    ...(data ? { data } : {}),
   };
   appendLine(job.paths.timeline, JSON.stringify(entry));
   job.recentTimeline.push(entry);
@@ -504,6 +506,13 @@ function processCodexEvent(job, event) {
   const pushTimeline = appendTimeline.bind(null, job);
 
   const now = meta.last_event_at = nowIso();
+  const worktree = event?.worktree_path || event?.worktree?.path ||
+    (typeof event?.worktree === "string" && event.worktree) ||
+    (meta.change_attribution === "worktree" && (event?.effective_cwd || event?.cwd));
+  if (typeof worktree === "string" && path.isAbsolute(worktree) && fs.existsSync(worktree)) {
+    meta.effective_cwd = path.resolve(worktree);
+    meta.change_attribution = "worktree";
+  }
   const error = event?.item?.type === "error" ? event.item : type === "error" ? event : null;
   if (error) {
     const msg = String(error.message || error.error?.message || JSON.stringify(error));
@@ -518,7 +527,7 @@ function processCodexEvent(job, event) {
         net.reconnect_count++;
         meta.health = "reconnecting";
         meta.current_activity = "Network reconnecting (" + retry[1] + "/" + retry[2] + ")...";
-        pushTimeline("NET_RETRY", msg);
+        pushTimeline("NET_RETRY", msg, undefined, { attempt: Number(retry[1]), max: Number(retry[2]), message: msg });
       } else {
         if (meta.error && (reconnect.test(meta.error) || fallback.test(meta.error))) meta.error = null;
         if (!meta.warnings.includes(msg)) meta.warnings.push(msg);
@@ -527,7 +536,7 @@ function processCodexEvent(job, event) {
         net.reconnect_attempt = 0;
         meta.health = "degraded_https";
         meta.current_activity = "Switched to HTTPS transport; continuing...";
-        pushTimeline("NET_FALLBACK", msg);
+        pushTimeline("NET_FALLBACK", msg, undefined, { mode: "https_fallback", message: msg });
       }
       try { writeMeta(meta); } catch { job.metaDirty = true; }
     } else if (msg.startsWith("Codex is ignoring ") || /deprecated setting/i.test(msg)) {
@@ -538,7 +547,7 @@ function processCodexEvent(job, event) {
     } else {
       meta.error = msg;
       meta.current_activity = "Error: " + truncate(msg, 120);
-      pushTimeline("ERROR", truncate(msg, 240));
+      pushTimeline("ERROR", truncate(msg, 240), undefined, { message: msg, source: type === "turn.failed" ? "turn" : "event" });
     }
     return;
   }
@@ -595,7 +604,7 @@ function processCodexEvent(job, event) {
     const msg = event.error?.message || JSON.stringify(event.error || event);
     meta.error = msg;
     meta.current_activity = `Turn failed: ${truncate(msg, 120)}`;
-    pushTimeline("ERROR", `Turn failed: ${truncate(msg, 240)}`);
+    pushTimeline("ERROR", `Turn failed: ${truncate(msg, 240)}`, undefined, { message: msg, source: type === "turn.failed" ? "turn" : "event" });
     return;
   }
 
@@ -605,12 +614,21 @@ function processCodexEvent(job, event) {
     const itemType = item.type || "item";
     const phase = type.slice(5); // started | updated | completed
 
+    let duration_ms = null;
+    if (item.id && (itemType === "command_execution" || itemType === "mcp_tool_call")) {
+      if (phase === "started") job.itemStartedAt.set(item.id, Date.parse(now));
+      if (phase === "completed" && job.itemStartedAt.has(item.id)) {
+        duration_ms = Math.max(0, Date.parse(now) - job.itemStartedAt.get(item.id));
+        job.itemStartedAt.delete(item.id);
+      }
+    }
+
     if (itemType === "command_execution") {
       const cmd = truncate(item.command || "", 160);
       if (phase === "started") {
         meta.stats.commands += 1;
         meta.current_activity = `Running command: ${cmd}`;
-        pushTimeline("CMD_START", cmd);
+        pushTimeline("CMD_START", cmd, undefined, { item_id: item.id || null, command: item.command || "", started_at: now });
       } else if (phase === "completed") {
         const exitCode =
           item.exit_code !== undefined ? `exit ${item.exit_code}` : item.status || "done";
@@ -618,7 +636,7 @@ function processCodexEvent(job, event) {
         const outPreview = item.aggregated_output
           ? truncate(item.aggregated_output, 240)
           : undefined;
-        pushTimeline("CMD_DONE", `${cmd} -> ${exitCode}`, outPreview);
+        pushTimeline("CMD_DONE", `${cmd} -> ${exitCode}`, outPreview, { item_id: item.id || null, command: item.command || "", exit_code: item.exit_code ?? null, status: item.status || "done", duration_ms });
       }
       return;
     }
@@ -632,8 +650,9 @@ function processCodexEvent(job, event) {
           if (!meta.files_touched.includes(p)) {
             meta.files_touched.push(p);
           }
+          job.fileActions.set(p, k);
           meta.stats.file_changes += 1;
-          pushTimeline("FILE", `[${k}] ${p}`);
+          pushTimeline("FILE", `[${k}] ${p}`, undefined, { path: p, action: k, effective_cwd: meta.effective_cwd || meta.cwd });
         }
         if (changes.length > 0) {
           meta.current_activity = `Modified ${changes.length} file(s): ${changes
@@ -665,12 +684,13 @@ function processCodexEvent(job, event) {
     }
 
     if (itemType === "mcp_tool_call") {
+      const toolData = { item_id: item.id || null, server: item.server || "mcp", tool: item.tool || "tool", status: item.status || null, duration_ms };
       const target = `${item.server || "mcp"}.${item.tool || "tool"}`;
       if (phase === "started") {
         meta.current_activity = `Calling MCP ${target}`;
-        pushTimeline("MCP_START", target);
+        pushTimeline("MCP_START", target, undefined, toolData);
       } else if (phase === "completed") {
-        pushTimeline("MCP_DONE", `${target} -> ${item.status || "done"}`);
+        pushTimeline("MCP_DONE", `${target} -> ${item.status || "done"}`, undefined, toolData);
       }
       return;
     }
@@ -688,7 +708,11 @@ function processCodexEvent(job, event) {
       const done = item.items.filter((t) => t.completed).length;
       const total = item.items.length;
       meta.current_activity = `Plan progress: ${done}/${total}`;
-      pushTimeline("PLAN", `Todo list updated (${done}/${total} done)`);
+      pushTimeline("PLAN", `Todo list updated (${done}/${total} done)`, undefined, { completed: done, total,
+        items: item.items.slice(0, 50).map(t => ({
+          text: String(t.text || t.title || t.step || ""), completed: Boolean(t.completed),
+        })),
+      });
       return;
     }
 
@@ -700,6 +724,177 @@ function processCodexEvent(job, event) {
 
   // Fallback for any other future event types
   pushTimeline("EVENT", `${type}`);
+}
+
+const snapshotLimit = 256 * 1024;
+const fileLimit = 50;
+const missing = { exists: false };
+const skipped = { exists: true, truncated: true };
+
+async function boundedCapture(job, capture, ms) {
+  const controller = new AbortController();
+  let timer;
+  try {
+    await Promise.race([
+      capture(job, controller.signal),
+      new Promise(resolve => { timer = setTimeout(resolve, ms); }),
+    ]);
+  } catch { /* Git and snapshots are optional. */ }
+  finally {
+    clearTimeout(timer);
+    controller.abort();
+  }
+}
+
+async function gitOutput(cwd, signal, ...args) {
+  try {
+    const { stdout } = await execFileAsync("git", ["--no-optional-locks", ...args], {
+      cwd, signal, windowsHide: true, encoding: "buffer", maxBuffer: 1024 * 1024,
+    });
+    return stdout.toString("utf8");
+  } catch { return null; }
+}
+
+function relativeFile(cwd, file) {
+  const rel = path.relative(cwd, file);
+  if (!rel || path.isAbsolute(rel) || rel === ".." || rel.startsWith(".." + path.sep)) return null;
+  return rel.split(path.sep).join("/");
+}
+
+function isJobArtifact(job, cwd, name) {
+  const jobs = path.resolve(JOBS_ROOT);
+  // The jobs directory can itself be an ancestor of an isolated checkout.
+  const logs = relativeFile(cwd, jobs) ? jobs : job.paths.dir;
+  return Boolean(relativeFile(logs, path.resolve(cwd, name)));
+}
+
+function textSnapshot(bytes) {
+  if (bytes.length > snapshotLimit || bytes.includes(0)) return skipped;
+  try {
+    return { exists: true, text: new TextDecoder("utf8", { fatal: true, ignoreBOM: true }).decode(bytes) };
+  } catch { return skipped; }
+}
+
+async function diskSnapshot(cwd, name) {
+  const file = path.resolve(cwd, name);
+  let handle;
+  try {
+    const stat = await fs.promises.lstat(file);
+    // Never follow a reported file through a link outside the workspace.
+    if (!stat.isFile() || stat.size > snapshotLimit ||
+        !relativeFile(await fs.promises.realpath(cwd), await fs.promises.realpath(file))) return skipped;
+    handle = await fs.promises.open(file, "r");
+    const buffer = Buffer.alloc(snapshotLimit + 1);
+    let size = 0;
+    while (size < buffer.length) {
+      const { bytesRead } = await handle.read(buffer, size, buffer.length - size);
+      if (!bytesRead) break;
+      size += bytesRead;
+    }
+    return textSnapshot(buffer.subarray(0, size));
+  } catch (err) { return err.code === "ENOENT" ? missing : skipped; }
+  finally { await handle?.close(); }
+}
+
+async function dirtyFiles(cwd, root, signal) {
+  if (!root) return [];
+  const status = await gitOutput(cwd, signal, "status", "--porcelain=v1", "-z", "--no-renames", "-uall", "--", ".");
+  return (status || "").split("\0").filter(Boolean)
+    .map(line => relativeFile(cwd, path.resolve(root, line.slice(3)))).filter(Boolean);
+}
+
+async function captureBaseline(job, signal) {
+  const { meta } = job;
+  const cwd = meta.effective_cwd;
+  job.baselineCwd = cwd;
+  const [root, commit] = await Promise.all(["--show-toplevel", "HEAD"].map(
+    arg => gitOutput(cwd, signal, "rev-parse", arg)));
+  signal.throwIfAborted();
+  meta.repository_root = root?.trim() || null;
+  meta.base_commit = commit?.trim() || null;
+  const names = (await dirtyFiles(cwd, meta.repository_root, signal))
+    .filter(name => !isJobArtifact(job, cwd, name));
+  signal.throwIfAborted();
+  job.dirty = new Set(names);
+  job.baseline = new Map();
+  await Promise.all(names.slice(0, fileLimit).map(async name => {
+    const value = await diskSnapshot(cwd, name);
+    if (!signal.aborted) job.baseline.set(name, value);
+  }));
+}
+
+async function committedFile(meta, name, signal) {
+  if (!meta.base_commit || !meta.repository_root) return missing;
+  const rel = relativeFile(meta.repository_root, path.resolve(meta.effective_cwd, name));
+  if (!rel) return missing;
+  try {
+    const { stdout } = await execFileAsync("git", ["show", meta.base_commit + ":" + rel], {
+      cwd: meta.repository_root, signal, windowsHide: true, encoding: "buffer", maxBuffer: snapshotLimit,
+    });
+    return textSnapshot(stdout);
+  } catch (err) { return err.code === 128 ? missing : skipped; }
+}
+
+async function captureChanges(job, signal) {
+  const { meta, paths } = job;
+  const cwd = meta.effective_cwd;
+  const moved = cwd !== job.baselineCwd;
+  if (moved) {
+    const root = await gitOutput(cwd, signal, "rev-parse", "--show-toplevel");
+    signal.throwIfAborted();
+    meta.repository_root = root?.trim() || null;
+  }
+  const [dirty, committed] = await Promise.all([
+    dirtyFiles(cwd, meta.repository_root, signal),
+    meta.base_commit && gitOutput(cwd, signal, "diff", "--relative", "--name-only", "--no-renames", "-z", meta.base_commit, "HEAD", "--", "."),
+  ]);
+  signal.throwIfAborted();
+  const touched = new Map();
+  for (const file of meta.files_touched) {
+    if (typeof file !== "string") continue;
+    const name = relativeFile(cwd, path.resolve(cwd, file));
+    if (name) touched.set(name, job.fileActions.get(file));
+  }
+  const baseline = moved ? new Map() : job.baseline || new Map();
+  const names = new Set([...touched.keys(), ...dirty, ...(committed || "").split("\0"), ...baseline.keys()]);
+  const files = [];
+  const candidates = [...names].filter(name => name && !name.split("/").includes(".git") &&
+    !isJobArtifact(job, cwd, name) &&
+    (moved || !job.dirty?.has(name) || baseline.has(name) || touched.has(name)));
+  // Compare pre-existing edits before applying the output cap. Limit concurrent Git processes.
+  for (let i = 0; i < candidates.length && files.length < fileLimit; i += 6) {
+    signal.throwIfAborted();
+    const batch = await Promise.all(candidates.slice(i, i + 6).map(async name => {
+      const [before, after] = await Promise.all([
+        baseline.get(name) || committedFile(meta, name, signal), diskSnapshot(cwd, name),
+      ]);
+      return { name, before, after };
+    }));
+    for (const { name, before, after } of batch) {
+      signal.throwIfAborted();
+      if (files.length >= fileLimit) break;
+      if (!touched.has(name) && before.exists === after.exists && before.text === after.text &&
+          (baseline.has(name) || !before.truncated && !after.truncated)) continue;
+      const reportedEdit = !meta.base_commit && /^(edit|update|modify|modified)$/.test(touched.get(name));
+      const action = !after.exists ? "deleted" : (before.exists || reportedEdit) ? "modified" : "added";
+      const save = (side, value) => {
+        if (value.text === undefined) return null;
+        const rel = "snapshots/" + side + "/" + files.length + ".txt";
+        fs.mkdirSync(path.join(paths.dir, "snapshots", side), { recursive: true });
+        fs.writeFileSync(path.join(paths.dir, rel), value.text, { mode: 0o600 });
+        return rel;
+      };
+      files.push({ path: name, action, before_snapshot: save("before", before),
+        after_snapshot: save("after", after), truncated: Boolean(before.truncated || after.truncated) });
+    }
+  }
+  signal.throwIfAborted();
+  fs.writeFileSync(path.join(paths.dir, "changes.json"), JSON.stringify({
+    attribution: "snapshot", base_commit: meta.base_commit, effective_cwd: cwd, generated_at: nowIso(), files,
+  }, null, 2));
+  meta.changes_count = files.length;
+  meta.has_task_snapshots = files.length > 0;
+  if (meta.change_attribution !== "worktree") meta.change_attribution = files.length ? "snapshot" : "git";
 }
 
 /**
@@ -717,8 +912,9 @@ function spawnCodexJob({
   reasoning_effort,
   parent_job_id,
   initial_session_id,
+  worktreePath,
 }) {
-  if (!cwd || !fs.existsSync(cwd)) {
+  if (!cwd || !fs.existsSync(cwd) || !fs.statSync(cwd).isDirectory()) {
     throw new Error(`Working directory does not exist: ${cwd}`);
   }
 
@@ -739,12 +935,14 @@ function spawnCodexJob({
   const finalArgs = args.map((a) =>
     a === "__LAST_MESSAGE_PATH__" ? paths.lastMessage : a
   );
+  const effectiveCwd = path.resolve(cwd, worktreePath || ".");
+  if (worktreePath && finalArgs.includes("-C")) finalArgs[finalArgs.indexOf("-C") + 1] = effectiveCwd;
 
   const meta = {
     job_id: jobId,
     ...origin,
     coordinator_pid: COORDINATOR_PID,
-    coordinator_started_at: COORDINATOR_STARTED_AT,
+    coordinator_started_at: origin.coordinator_started_at || COORDINATOR_STARTED_AT,
     workspace_name: path.basename(path.resolve(cwd)) || path.resolve(cwd),
     mode,
     label: label || null,
@@ -770,6 +968,14 @@ function spawnCodexJob({
     reasoning_effort: reasoning_effort || null,
     parent_job_id: parent_job_id || null,
     session_id: initial_session_id || null,
+    original_cwd: path.resolve(cwd),
+    effective_cwd: effectiveCwd,
+    repository_root: null,
+    base_commit: null,
+    change_attribution: worktreePath || finalArgs.includes("--worktree") ? "worktree" : "git",
+    has_task_snapshots: false,
+    changes_count: 0,
+    has_full_prompt: Boolean(prompt),
     prompt_preview: prompt ? truncate(prompt, 240) : null,
     started_at: nowIso(),
     finished_at: null,
@@ -793,6 +999,10 @@ function spawnCodexJob({
     log_dir: dir,
   };
 
+  if (prompt) fs.writeFileSync(path.join(dir, "prompt.txt"), String(prompt), { mode: 0o600 });
+  writeMeta(meta);
+  let resolveStarted;
+  const startedPromise = new Promise(resolve => { resolveStarted = resolve; });
   let resolveDone;
   const donePromise = new Promise((r) => {
     resolveDone = r;
@@ -805,6 +1015,9 @@ function spawnCodexJob({
     recentTimeline: [],
     listeners: new Set(),
     assistantMessages: [],
+    itemStartedAt: new Map(),
+    fileActions: new Map(),
+    startedPromise,
     donePromise,
     resolveDone,
     cancelRequested: false,
@@ -856,10 +1069,11 @@ function spawnCodexJob({
     const input = resume
       ? "Continue the interrupted task from the current state. Do not redo finished work. Complete remaining work and verification, then report the result."
       : prompt;
+    job.itemStartedAt.clear();
     job.turnFailed = false;
     const started = Date.now();
     const child = spawn(executable, binaryArgs(cliArgs), {
-      cwd: meta.cwd,
+      cwd: worktreePath ? meta.effective_cwd : meta.cwd,
       windowsHide: true,
       detached: process.platform !== "win32",
       shell: NEEDS_WINDOWS_SHELL,
@@ -917,7 +1131,7 @@ function spawnCodexJob({
       } else return;
       supersededByWatchdog = true;
       meta.health = "stalled";
-      appendTimeline(job, "STALL", stallReason);
+      appendTimeline(job, "STALL", stallReason, undefined, { reason: stallReason });
       void killProcessTree(child.pid);
     }, watchdogMs);
     watchdog.unref();
@@ -938,12 +1152,17 @@ function spawnCodexJob({
       child.once("close", (exitCode, signal) => done(exitCode, signal));
     });
     writeMeta(meta);
+    resolveStarted();
     return closed;
   }
 
-  function finish(status, outcome = {}) {
+  async function finish(status, outcome = {}) {
     clearInterval(cancelTimer);
     clearInterval(flushTimer);
+    if (meta.finished_at) return;
+    resolveStarted();
+    await boundedCapture(job, captureChanges, 2500);
+    job.baseline = job.dirty = null;
     if (meta.finished_at) return;
     meta.finished_at = nowIso();
     meta.exit_code = outcome.exitCode ?? null;
@@ -970,6 +1189,7 @@ function spawnCodexJob({
   }
 
   async function supervise() {
+    await boundedCapture(job, captureBaseline, 1200);
     const recovery = meta.recovery;
     while (!checkCancel()) {
       const outcome = await launchAttempt();
@@ -993,7 +1213,7 @@ function spawnCodexJob({
       recovery.last_reason = reason;
       recovery.next_retry_at = new Date(Date.now() + delay).toISOString();
       recovery.history.push({ attempt, reason, at: nowIso(), delay_ms: delay, exit_code: outcome.exitCode });
-      appendTimeline(job, "AUTO_RECOVER", meta.current_activity, reason);
+      appendTimeline(job, "AUTO_RECOVER", meta.current_activity, reason, { attempt, max: maxAutoRetries, reason, delay_ms: delay, mode: meta.session_id ? "resume" : "restart" });
       writeMeta(meta);
       try {
         await sleep(delay, undefined, { signal: controller.signal });
@@ -1036,6 +1256,34 @@ function buildCommonOptions({ model, reasoning_effort, worktree, skip_git_repo_c
     }
   }
   return opts;
+}
+
+// The detached UI runner shares the same supervisor, persistence and cancellation marker.
+export function launchLocalJob(action, parentId, input) {
+  if (!/^[\w-][\w.-]*$/.test(parentId)) throw new Error("Invalid job ID");
+  const parent = readMeta(parentId);
+  if (!parent) throw new Error("Job not found: " + parentId);
+  if (!["resume", "retry"].includes(action)) throw new Error("Invalid local action");
+  const resume = action === "resume";
+  if (resume && parent.status === "running") throw new Error("Parent job is still running");
+  if (resume && !parent.session_id) throw new Error("Missing session_id");
+  const prompt = resume ? (input ?? "Continue the previous task.") :
+    fs.readFileSync(path.join(jobDirOf(parentId), "prompt.txt"), "utf8");
+  if (!prompt.trim()) throw new Error("Empty prompt");
+  const { cwd, model, reasoning_effort, session_id, coordinator_started_at } = parent;
+  const sandbox = parent.sandbox || "workspace-write";
+  const common = buildCommonOptions({ model, reasoning_effort,
+    skip_git_repo_check: parent.command?.includes("--skip-git-repo-check"),
+    worktree: parent.command?.includes("--worktree") });
+  const args = resume
+    ? ["exec", "resume", "--json", "-o", "__LAST_MESSAGE_PATH__", ...common, String(session_id), "-"]
+    : ["exec", "--json", "--color", "never", "-C", path.resolve(cwd), "-s", sandbox,
+       "-o", "__LAST_MESSAGE_PATH__", ...common, "-"];
+  return spawnCodexJob({
+    origin: { ...coordinator({}, parent), coordinator_started_at },
+    mode: resume ? "resume" : "exec", label: action, args, cwd, prompt, sandbox, model,
+    reasoning_effort, parent_job_id: parentId, initial_session_id: session_id,
+  });
 }
 
 async function getCodexVersion() {
@@ -1205,6 +1453,7 @@ async function handleCodexStart(args) {
     origin,
     mode: "exec",
     args: cliArgs,
+    worktreePath: args.worktree_path || (typeof args.worktree === "string" ? args.worktree : null),
     cwd,
     prompt,
     label: args.label,
@@ -1212,6 +1461,7 @@ async function handleCodexStart(args) {
     model: args.model,
     reasoning_effort: args.reasoning_effort,
   });
+  await job.startedPromise;
 
   return {
     job_id: job.meta.job_id,
@@ -1299,6 +1549,7 @@ async function handleCodexReview(args) {
     origin: coordinator(args),
     mode: "review",
     args: cliArgs,
+    worktreePath: args.worktree_path || (typeof args.worktree === "string" ? args.worktree : null),
     cwd,
     prompt: stdinPrompt,
     label: args.label || `review-${scope}`,
@@ -1306,6 +1557,7 @@ async function handleCodexReview(args) {
     model: args.model,
     reasoning_effort: args.reasoning_effort,
   });
+  await job.startedPromise;
 
   return {
     job_id: job.meta.job_id,
@@ -1376,6 +1628,7 @@ async function handleCodexResume(args) {
     origin: coordinator(args, prevMeta),
     mode: "resume",
     args: cliArgs,
+    worktreePath: args.worktree_path || (typeof args.worktree === "string" ? args.worktree : null),
     cwd,
     prompt,
     label: args.label || (prevMeta?.label ? `${prevMeta.label}-cont` : "resume"),
@@ -1385,6 +1638,7 @@ async function handleCodexResume(args) {
     parent_job_id: parentJobId,
     initial_session_id: sessionId,
   });
+  await job.startedPromise;
 
   return {
     job_id: job.meta.job_id,
@@ -2138,82 +2392,86 @@ async function handleMessage(msg) {
   }
 }
 
-const rl = readline.createInterface({
-  input: process.stdin,
-  crlfDelay: Infinity,
-});
+if (isServer) startServer();
 
-let pendingRequests = 0;
-let stdinClosed = false;
+function startServer() {
+  const rl = readline.createInterface({
+    input: process.stdin,
+    crlfDelay: Infinity,
+  });
 
-function maybeExitAfterStdinClose() {
-  if (stdinClosed && pendingRequests === 0) {
-    cleanupOnExit();
-    process.exit(0);
+  let pendingRequests = 0;
+  let stdinClosed = false;
+
+  function maybeExitAfterStdinClose() {
+    if (stdinClosed && pendingRequests === 0) {
+      cleanupOnExit();
+      process.exit(0);
+    }
   }
-}
 
-rl.on("line", (line) => {
-  const trimmed = line.trim();
-  if (!trimmed) return;
-  try {
-    const msg = JSON.parse(trimmed);
-    pendingRequests += 1;
-    Promise.resolve(handleMessage(msg)).finally(() => {
-      pendingRequests -= 1;
-      maybeExitAfterStdinClose();
-    });
-  } catch (err) {
-    sendError(null, -32700, `Parse error: ${err.message}`);
-  }
-});
+  rl.on("line", (line) => {
+    const trimmed = line.trim();
+    if (!trimmed) return;
+    try {
+      const msg = JSON.parse(trimmed);
+      pendingRequests += 1;
+      Promise.resolve(handleMessage(msg)).finally(() => {
+        pendingRequests -= 1;
+        maybeExitAfterStdinClose();
+      });
+    } catch (err) {
+      sendError(null, -32700, `Parse error: ${err.message}`);
+    }
+  });
 
-rl.on("close", () => {
-  stdinClosed = true;
-  if (pendingRequests) cleanupOnExit();
-  maybeExitAfterStdinClose();
-});
+  rl.on("close", () => {
+    stdinClosed = true;
+    if (pendingRequests) cleanupOnExit();
+    maybeExitAfterStdinClose();
+  });
 
-// Clean up active child processes on exit
-function cleanupOnExit() {
-  for (const job of activeJobs.values()) {
-    if (job.meta.status === "running") {
-      job.cancelRequested = true;
-      job.abortBackoff();
-      job.meta.status = job.meta.phase = "interrupted";
-      job.meta.health = "fatal";
-      job.meta.finished_at = nowIso();
-      job.meta.recovery.next_retry_at = null;
-      job.meta.current_activity = "Supervisor stopped";
-      try { writeMeta(job.meta); } catch {}
-      job.resolveDone(job.meta);
-      if (!job.meta.pid) continue;
-      try {
-        if (process.platform === "win32") {
-          spawn("taskkill", ["/PID", String(job.meta.pid), "/T", "/F"], {
-            windowsHide: true,
-            detached: true,
-            stdio: "ignore",
-          }).unref();
-        } else {
-          try {
-            process.kill(-job.meta.pid, "SIGTERM");
-          } catch {
-            process.kill(job.meta.pid, "SIGTERM");
+  // Clean up active child processes on exit
+  function cleanupOnExit() {
+    for (const job of activeJobs.values()) {
+      if (job.meta.status === "running") {
+        job.cancelRequested = true;
+        job.abortBackoff();
+        job.meta.status = job.meta.phase = "interrupted";
+        job.meta.health = "fatal";
+        job.meta.finished_at = nowIso();
+        job.meta.recovery.next_retry_at = null;
+        job.meta.current_activity = "Supervisor stopped";
+        try { writeMeta(job.meta); } catch {}
+        job.resolveDone(job.meta);
+        if (!job.meta.pid) continue;
+        try {
+          if (process.platform === "win32") {
+            spawn("taskkill", ["/PID", String(job.meta.pid), "/T", "/F"], {
+              windowsHide: true,
+              detached: true,
+              stdio: "ignore",
+            }).unref();
+          } else {
+            try {
+              process.kill(-job.meta.pid, "SIGTERM");
+            } catch {
+              process.kill(job.meta.pid, "SIGTERM");
+            }
           }
+        } catch {
+          // ignore
         }
-      } catch {
-        // ignore
       }
     }
   }
-}
 
-process.on("SIGINT", () => {
-  cleanupOnExit();
-  process.exit(0);
-});
-process.on("SIGTERM", () => {
-  cleanupOnExit();
-  process.exit(0);
-});
+  process.on("SIGINT", () => {
+    cleanupOnExit();
+    process.exit(0);
+  });
+  process.on("SIGTERM", () => {
+    cleanupOnExit();
+    process.exit(0);
+  });
+}
