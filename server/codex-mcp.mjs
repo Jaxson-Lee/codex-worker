@@ -29,7 +29,7 @@ import { promisify } from "node:util";
 const execFileAsync = promisify(execFile);
 
 const SERVER_NAME = "codex-worker";
-const SERVER_VERSION = "1.4.0";
+const SERVER_VERSION = "1.5.0";
 const COORDINATOR_STARTED_AT = nowIso();
 const COORDINATOR_PID = process.ppid || process.pid;
 const COORDINATOR_ID = (

@@ -92,7 +92,8 @@ function createJobStore({ vscode = require("vscode"), jobsDir, config, concurren
       (m.status === "running" ? running : history).push(jobs.get(m.job_id));
     }
     counts.done = counts.completed;
-    visible = running.concat(history.slice(0, Math.max(0, get("maxJobs", 30))))
+    const limit = Math.max(0, get("maxJobs", 30));
+    visible = (get("showAllRunningJobs", true) ? running.concat(history.slice(0, limit)) : scoped.slice(0, limit))
       .filter(({ meta }) => filter === "all" || (filter === "attention" ? attention(meta) : meta.status === filter));
     const hash = createHash("sha256");
     hash.update(JSON.stringify([counts, diagnostics, filter, only, get("groupBy"), [...cancelling], [...unseen],

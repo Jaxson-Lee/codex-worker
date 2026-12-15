@@ -94,7 +94,7 @@ async function buildJobPayload(job, { store, diffService }) {
     prompt: prompt ?? job.meta.prompt_preview ?? "", changes,
     resultRaw: result ?? "", resultHtml: renderSafeMarkdown(result), hasResult: result !== null,
     stderr: (stderr || "").replace(/\r?\n$/, "").split(/\r?\n/).slice(-120).join("\n"),
-    resumeChain: (chain || []).map(item => typeof item === "string" ? { id: item } :
+    resumeChain: (Array.isArray(chain) ? chain : [...chain.ancestors, job, ...chain.children]).map(item => typeof item === "string" ? { id: item } :
       { id: item.id ?? item.job_id ?? item.meta?.job_id, label: item.meta?.label ?? item.label })
   };
 }
@@ -165,7 +165,10 @@ function createWorkerDetailManager(deps) {
           try {
             const reply = msg.type === "retry" ? await controlClient.retryJob(current)
               : await controlClient.resumeJob(current, msg.prompt.trim());
-            if (reply?.ok && validId(reply.job_id)) open(reply.job_id);
+            if (reply?.ok && validId(reply.job_id)) {
+              await store.refresh?.(true);
+              open(reply.job_id);
+            }
             else if (reply?.error) throw new Error(String(reply.error));
           } finally { state.busy = false; }
           return;

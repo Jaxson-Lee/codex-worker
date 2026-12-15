@@ -1,6 +1,6 @@
 {
   "name": "codex-worker",
-  "version": "1.4.0",
+  "version": "1.5.0",
   "logo": "vscode-extension/media/icon.png",
   "description": "Asynchronous orchestration plugin for local OpenAI Codex CLI with live status, readable timeline logs, resume, review, and cancellation.",
   "repository": "https://github.com/Jaxson-Lee/codex-worker"

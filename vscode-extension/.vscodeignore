@@ -5,3 +5,10 @@ install.sh
 Thumbs.db
 *.log
 test*
+**/*.test.*
+**/__tests__/**
+.vscode/**
+node_modules/**
+*.map
+test/**
+tests/**
