@@ -17,6 +17,8 @@
  */
 
 import { spawn, execFile } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import { setTimeout as sleep } from "node:timers/promises";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -170,6 +172,10 @@ function resolveCodexBinary() {
 }
 
 const CODEX_BIN = resolveCodexBinary();
+// Run Node CLI shims directly, without a shell wrapper or an extra process.
+const nodeShim = /\.[cm]?js$/i.test(CODEX_BIN);
+const executable = nodeShim ? process.execPath : CODEX_BIN;
+const binaryArgs = args => nodeShim ? [CODEX_BIN, ...args] : args;
 const NEEDS_WINDOWS_SHELL =
   process.platform === "win32" && /\.(cmd|bat)$/i.test(CODEX_BIN);
 
@@ -288,9 +294,7 @@ async function killProcessTree(pid) {
     try {
       process.kill(-pid, "SIGTERM");
       await new Promise((r) => setTimeout(r, 300));
-      if (isPidAlive(pid)) {
-        process.kill(-pid, "SIGKILL");
-      }
+      try { process.kill(-pid, "SIGKILL"); } catch { /* Group exited. */ }
       return;
     } catch {
       // Fallback below
@@ -356,6 +360,51 @@ function formatDurationMs(ms) {
 // Job Manager (in-memory active jobs + disk-persisted metadata & logs)
 // ---------------------------------------------------------------------------
 /** @type {Map<string, any>} */
+function setting(name, fallback, min, max) {
+  const raw = process.env["CODEX_WORKER_" + name]?.trim();
+  const n = Number(raw);
+  return raw && Number.isFinite(n) ? Math.max(min, Math.min(max, Math.round(n))) : fallback;
+}
+
+const maxAutoRetries = setting("MAX_AUTO_RETRIES", 2, 0, 5);
+const baseDelay = setting("RETRY_BASE_DELAY_MS", 5000, 100, 60000);
+const stallMs = setting("STALL_TIMEOUT_SEC", 480, 1, 3600) * 1000;
+const reconnectMs = setting("RECONNECT_STALL_SEC", 90, 1, 600) * 1000;
+const watchdogMs = setting("WATCHDOG_INTERVAL_MS", 5000, 100, 30000);
+const reconnect = /^Reconnecting\.\.\.\s*(\d+)\s*\/\s*(\d+)/i;
+const fallback = /Falling back from WebSockets to HTTPS transport/i;
+
+function classifyFailure({ meta, exitCode, signal, recentStderr }) {
+  const message = [meta.error, recentStderr, signal].join("\n");
+  if (/\b(?:401|403|auth|unauthorized|forbidden)\b|authentication|authorization|invalid[ _-]?api[ _-]?key|insufficient[ _]quota|billing|context[ _]length.*exceed|exceeds?.*context[ _]length|invalid[ _-](?:model|argument|flag)|model.*(?:does not exist|not found)|unexpected argument|unknown (?:option|flag)|user cancel(?:l)?ed|cancel(?:l)?ed by user/i.test(message))
+    return "fatal";
+  if (/tls handshake eof|stream disconnected|reconnecting\.\.\.|failed to connect to responses websocket|request timed out|etimedout|econnreset|econnrefused|enetunreach|ehostunreach|socket hang up|broken pipe|unexpected eof|\b(?:429|502|503|504)\b|rate[ _]limit|connection (?:reset|closed)|network error/i.test(message)
+      || (exitCode !== 0 && meta.health === "reconnecting"))
+    return "network_error";
+  return null;
+}
+
+function telemetry(meta) {
+  const end = meta.finished_at ? Date.parse(meta.finished_at) : Date.now();
+  return {
+    phase: meta.phase ?? (meta.status === "running" ? "executing" : meta.status),
+    health: meta.health ?? (["failed", "interrupted"].includes(meta.status) ? "fatal" : "healthy"),
+    idle_seconds: Math.max(0, Math.floor((end - Date.parse(meta.last_output_at || meta.started_at)) / 1000)),
+    last_event_at: meta.last_event_at ?? null,
+    last_output_at: meta.last_output_at ?? null,
+    last_meaningful_event_at: meta.last_meaningful_event_at ?? null,
+    transport: meta.transport ?? null,
+    recovery: meta.recovery ?? null,
+  };
+}
+
+function buildWaitCommand(jobId) {
+  const script = fileURLToPath(new URL("./wait-job.mjs", import.meta.url));
+  return 'node "' + script + '" ' + jobId;
+}
+
+const waitHint = "Launch wait_command with background run_command (WaitMsBeforeAsync: 500), then end your turn and wait for wakeup. Do not poll codex_result.";
+
 const activeJobs = new Map();
 
 function jobDirOf(jobId) {
@@ -414,8 +463,10 @@ function reconcilePersistedJobsOnStartup() {
     if (!entry.isDirectory()) continue;
     const meta = readMeta(entry.name);
     if (!meta) continue;
-    if (meta.status === "running" && !isPidAlive(meta.pid)) {
-      meta.status = "interrupted";
+    if (meta.status === "running" && !isPidAlive(meta.pid) && !isPidAlive(meta.supervisor_pid)) {
+      meta.status = meta.phase = "interrupted";
+      meta.health = "fatal";
+      if (meta.recovery) meta.recovery.next_retry_at = null;
       meta.finished_at = meta.finished_at || nowIso();
       meta.current_activity = "Previous server session ended before job finished";
       try {
@@ -449,8 +500,55 @@ function appendTimeline(job, kind, summary, detail) {
  */
 function processCodexEvent(job, event) {
   const meta = job.meta;
-  const type = event?.type || "unknown";
+  const type = String(event?.type || "unknown");
   const pushTimeline = appendTimeline.bind(null, job);
+
+  const now = meta.last_event_at = nowIso();
+  const error = event?.item?.type === "error" ? event.item : type === "error" ? event : null;
+  if (error) {
+    const msg = String(error.message || error.error?.message || JSON.stringify(error));
+    const retry = reconnect.exec(msg);
+    const net = meta.transport;
+    if (retry || fallback.test(msg)) {
+      net.last_network_event = msg;
+      net.last_network_event_at = now;
+      if (retry) {
+        net.reconnect_attempt = Number(retry[1]);
+        net.reconnect_max = Number(retry[2]);
+        net.reconnect_count++;
+        meta.health = "reconnecting";
+        meta.current_activity = "Network reconnecting (" + retry[1] + "/" + retry[2] + ")...";
+        pushTimeline("NET_RETRY", msg);
+      } else {
+        if (meta.error && (reconnect.test(meta.error) || fallback.test(meta.error))) meta.error = null;
+        if (!meta.warnings.includes(msg)) meta.warnings.push(msg);
+        net.mode = "https_fallback";
+        net.fallback_at = now;
+        net.reconnect_attempt = 0;
+        meta.health = "degraded_https";
+        meta.current_activity = "Switched to HTTPS transport; continuing...";
+        pushTimeline("NET_FALLBACK", msg);
+      }
+      try { writeMeta(meta); } catch { job.metaDirty = true; }
+    } else if (msg.startsWith("Codex is ignoring ") || /deprecated setting/i.test(msg)) {
+      if (!meta.warnings.includes(msg)) {
+        meta.warnings.push(msg);
+        pushTimeline("WARN", truncate(msg, 240));
+      }
+    } else {
+      meta.error = msg;
+      meta.current_activity = "Error: " + truncate(msg, 120);
+      pushTimeline("ERROR", truncate(msg, 240));
+    }
+    return;
+  }
+  if (type === "thread.started" || type.startsWith("item.") ||
+      (type.startsWith("turn.") && type !== "turn.failed")) {
+    if (type === "turn.completed") job.turnFailed = false;
+    meta.last_meaningful_event_at = now;
+    meta.phase = "executing";
+    meta.health = "healthy";
+  }
 
   // Session / Thread ID discovery
   if (type === "thread.started" && event.thread_id) {
@@ -459,7 +557,7 @@ function processCodexEvent(job, event) {
     pushTimeline("SESSION", `Started session ${event.thread_id}`);
     return;
   }
-  if (!meta.session_id && (event.thread_id || event.session_id)) {
+  if (!meta.session_id && (event?.thread_id || event?.session_id)) {
     meta.session_id = event.thread_id || event.session_id;
   }
 
@@ -493,28 +591,11 @@ function processCodexEvent(job, event) {
   }
 
   if (type === "turn.failed") {
+    job.turnFailed = true;
     const msg = event.error?.message || JSON.stringify(event.error || event);
     meta.error = msg;
     meta.current_activity = `Turn failed: ${truncate(msg, 120)}`;
     pushTimeline("ERROR", `Turn failed: ${truncate(msg, 240)}`);
-    return;
-  }
-
-  if (type === "error") {
-    const msg = event.message || event.error?.message || JSON.stringify(event);
-    const isConfigWarning =
-      typeof msg === "string" &&
-      (msg.startsWith("Codex is ignoring ") || /deprecated setting/i.test(msg));
-    if (isConfigWarning) {
-      if (!meta.warnings.includes(msg)) {
-        meta.warnings.push(msg);
-        pushTimeline("WARN", truncate(msg, 240));
-      }
-    } else {
-      meta.error = msg;
-      meta.current_activity = `Error: ${truncate(msg, 120)}`;
-      pushTimeline("ERROR", truncate(msg, 240));
-    }
     return;
   }
 
@@ -611,23 +692,6 @@ function processCodexEvent(job, event) {
       return;
     }
 
-    if (itemType === "error") {
-      const msg = item.message || JSON.stringify(item);
-      const isConfigWarning =
-        typeof msg === "string" &&
-        (msg.startsWith("Codex is ignoring ") || /deprecated setting/i.test(msg));
-      if (isConfigWarning) {
-        if (!meta.warnings.includes(msg)) {
-          meta.warnings.push(msg);
-          pushTimeline("WARN", truncate(msg, 240));
-        }
-      } else {
-        meta.error = msg;
-        pushTimeline("ERROR", truncate(msg, 240));
-      }
-      return;
-    }
-
     if (phase === "completed") {
       pushTimeline("ITEM", `${itemType} completed`);
     }
@@ -685,6 +749,20 @@ function spawnCodexJob({
     mode,
     label: label || null,
     status: "running",
+    supervisor_pid: process.pid,
+    phase: "starting",
+    health: "healthy",
+    last_event_at: null,
+    last_output_at: null,
+    last_meaningful_event_at: null,
+    transport: {
+      mode: "websocket", reconnect_attempt: 0, reconnect_max: 0, reconnect_count: 0,
+      fallback_at: null, last_network_event: null, last_network_event_at: null,
+    },
+    recovery: {
+      attempts: 0, max_attempts: maxAutoRetries, last_reason: null,
+      next_retry_at: null, history: [],
+    },
     pid: null,
     cwd: path.resolve(cwd),
     sandbox: sandbox || null,
@@ -733,155 +811,205 @@ function spawnCodexJob({
     metaDirty: false,
   };
 
-  const child = spawn(CODEX_BIN, finalArgs, {
-    cwd: meta.cwd,
-    windowsHide: true,
-    detached: process.platform !== "win32",
-    shell: NEEDS_WINDOWS_SHELL,
-    stdio: ["pipe", "pipe", "pipe"],
-    env: {
-      ...process.env,
-      NO_COLOR: "1",
-      FORCE_COLOR: "0",
-    },
-  });
-
-  job.child = child;
-  meta.pid = child.pid || null;
-  writeMeta(meta);
   activeJobs.set(jobId, job);
   if (!meta.coordinator_name) setImmediate(() => lookupCoordinatorName(meta));
 
-  // Write prompt to stdin if supplied, then close stdin so Codex begins
-  try {
-    if (prompt !== undefined && prompt !== null && prompt !== "") {
-      child.stdin.write(String(prompt), "utf8");
-    }
-    child.stdin.end();
-  } catch (err) {
-    appendLine(paths.stderr, `[stdin write error] ${err.message}`);
-  }
-
-  // Periodic metadata flush while running (avoids excessive disk writes)
-  const flushTimer = setInterval(() => {
-    if (job.metaDirty) {
-      job.metaDirty = false;
-      try {
-        writeMeta(meta);
-      } catch {
-        // ignore
-      }
-    }
-  }, 1000);
-  flushTimer.unref();
-
   const marker = path.join(dir, "cancel.requested");
-  const cancelTimer = setInterval(() => {
-    if (job.cancelRequested || !fs.existsSync(marker)) return;
+  const controller = new AbortController();
+  job.abortBackoff = () => controller.abort();
+  job.cancel = () => {
+    if (job.cancelRequested || meta.finished_at) return;
     job.cancelRequested = true;
-    try { fs.unlinkSync(marker); } catch {}
-    try {
-      appendTimeline(job, "CANCEL", "Cancellation requested externally");
-    } catch (err) {
-      meta.warnings.push(`Cannot log cancellation: ${err.message}`);
-    }
-    void killProcessTree(meta.pid);
-  }, 500);
-  cancelTimer.unref();
-
-  // Stream stdout (JSONL events)
-  const rlOut = readline.createInterface({
-    input: child.stdout,
-    crlfDelay: Infinity,
-  });
-  rlOut.on("line", (line) => {
-    const trimmed = line.trim();
-    if (!trimmed) return;
-    appendLine(paths.events, trimmed);
-    try {
-      const event = JSON.parse(trimmed);
-      processCodexEvent(job, event);
-    } catch {
-      // Non-JSON line on stdout; still record in timeline
-      appendTimeline(job, "STDOUT", truncate(trimmed, 240));
-    }
-    job.metaDirty = true;
-  });
-
-  // Stream stderr
-  const rlErr = readline.createInterface({
-    input: child.stderr,
-    crlfDelay: Infinity,
-  });
-  rlErr.on("line", (line) => {
-    meta.stats.stderr_lines += 1;
-    appendLine(paths.stderr, `[${nowIso()}] ${line}`);
-    job.metaDirty = true;
-  });
-
-  const finalize = (exitCode, signal, spawnErr) => {
-    clearInterval(flushTimer);
-    clearInterval(cancelTimer);
-    if (meta.finished_at) return; // already finalized
-
-    if (!job.cancelRequested && fs.existsSync(marker)) {
-      job.cancelRequested = true;
-      try { fs.unlinkSync(marker); } catch {}
-    }
-
-    meta.finished_at = nowIso();
-    meta.exit_code = exitCode;
-    meta.signal = signal || null;
-
-    if (spawnErr) {
-      meta.status = "failed";
-      meta.error = `Failed to spawn codex: ${spawnErr.message}`;
-      meta.current_activity = meta.error;
-    } else if (job.cancelRequested) {
-      meta.status = "cancelled";
-      meta.current_activity = "Cancelled by user";
-    } else if (exitCode === 0) {
-      meta.status = "completed";
-      if (meta.error) {
-        if (!meta.warnings.includes(meta.error)) {
-          meta.warnings.push(meta.error);
-        }
-        meta.error = null;
-      }
-      meta.current_activity = "Completed";
-    } else {
-      meta.status = "failed";
-      if (!meta.error) {
-        meta.error = `Codex exited with code ${exitCode}${
-          signal ? ` (signal ${signal})` : ""
-        }`;
-      }
-      meta.current_activity = meta.error;
-    }
-
-    // Grab final message preview from -o file if available
-    if (fs.existsSync(paths.lastMessage)) {
-      try {
-        const text = fs.readFileSync(paths.lastMessage, "utf8").trim();
-        if (text) {
-          meta.last_message_preview = truncate(text, 300);
-        }
-      } catch {
-        // ignore
-      }
-    }
-
-    try {
-      writeMeta(meta);
-    } catch {
-      // ignore
-    }
-    job.resolveDone(meta);
+    job.abortBackoff();
+    if (job.child) void killProcessTree(job.child.pid);
   };
 
-  child.on("error", (err) => finalize(-1, null, err));
-  child.on("close", (code, signal) => finalize(code, signal, null));
+  function checkCancel() {
+    if (fs.existsSync(marker)) {
+      try { fs.unlinkSync(marker); } catch {}
+      job.cancel();
+    }
+    return job.cancelRequested;
+  }
 
+  const cancelTimer = setInterval(checkCancel, 100);
+  cancelTimer.unref();
+  const flushTimer = setInterval(() => {
+    if (job.metaDirty) {
+      try {
+        writeMeta(meta);
+        job.metaDirty = false;
+      } catch { /* Retry next tick. */ }
+    }
+  }, 500);
+  flushTimer.unref();
+
+  function launchAttempt() {
+    const resume = meta.recovery.attempts > 0 && meta.session_id;
+    const cliArgs = resume ? [
+      "exec", "resume", "--json", "-o", paths.lastMessage,
+      ...buildCommonOptions({
+        model, reasoning_effort,
+        skip_git_repo_check: finalArgs.includes("--skip-git-repo-check"),
+      }), String(meta.session_id), "-",
+    ] : finalArgs;
+    const input = resume
+      ? "Continue the interrupted task from the current state. Do not redo finished work. Complete remaining work and verification, then report the result."
+      : prompt;
+    job.turnFailed = false;
+    const started = Date.now();
+    const child = spawn(executable, binaryArgs(cliArgs), {
+      cwd: meta.cwd,
+      windowsHide: true,
+      detached: process.platform !== "win32",
+      shell: NEEDS_WINDOWS_SHELL,
+      stdio: ["pipe", "pipe", "pipe"],
+      env: { ...process.env, NO_COLOR: "1", FORCE_COLOR: "0" },
+    });
+    job.child = child;
+    meta.pid = child.pid || null;
+    meta.recovery.next_retry_at = null;
+    meta.phase = "starting";
+    meta.health = "healthy";
+    meta.transport.mode = "websocket";
+    meta.transport.reconnect_attempt = 0;
+    meta.current_activity = resume ? "Resuming Codex..." : "Starting Codex...";
+    let recentStderr = "";
+    let supersededByWatchdog = false;
+    let stallReason = null;
+    let spawnError;
+    child.stdin.on("error", err => appendLine(paths.stderr, "[stdin] " + err.message));
+    child.stdin.end(String(input ?? ""));
+
+    function collect(stream, handleLine) {
+      const lines = readline.createInterface({ input: stream, crlfDelay: Infinity });
+      lines.on("line", line => {
+        meta.last_output_at = nowIso();
+        job.metaDirty = true;
+        handleLine(line);
+      });
+    }
+    collect(child.stdout, line => {
+      const trimmed = line.trim();
+      if (!trimmed) return;
+      appendLine(paths.events, trimmed);
+      let event;
+      try { event = JSON.parse(trimmed); }
+      catch { return appendTimeline(job, "STDOUT", truncate(trimmed, 240)); }
+      processCodexEvent(job, event);
+    });
+    collect(child.stderr, line => {
+      meta.stats.stderr_lines++;
+      recentStderr = (recentStderr + "\n" + line).slice(-8192);
+      appendLine(paths.stderr, "[" + nowIso() + "] " + line);
+    });
+
+    const watchdog = setInterval(() => {
+      if (supersededByWatchdog || job.cancelRequested || !child.pid) return;
+      // A fresh attempt gets a full idle window even after a long backoff.
+      const idle = Date.now() - Math.max(started, Date.parse(meta.last_output_at || meta.started_at));
+      const net = meta.transport;
+      if (meta.health === "reconnecting" && net.reconnect_max > 0 &&
+          net.reconnect_attempt >= net.reconnect_max && idle >= reconnectMs) {
+        stallReason = "reconnect_stall";
+      } else if (idle >= stallMs) {
+        stallReason = "idle_stall";
+      } else return;
+      supersededByWatchdog = true;
+      meta.health = "stalled";
+      appendTimeline(job, "STALL", stallReason);
+      void killProcessTree(child.pid);
+    }, watchdogMs);
+    watchdog.unref();
+
+    const closed = new Promise(resolve => {
+      let settled = false;
+      const done = (exitCode, signal) => {
+        if (settled) return;
+        settled = true;
+        clearInterval(watchdog);
+        job.child = null;
+        resolve({ exitCode, signal, recentStderr, stallReason, spawnError });
+      };
+      child.once("error", err => {
+        spawnError = err;
+        done(-1, null);
+      });
+      child.once("close", (exitCode, signal) => done(exitCode, signal));
+    });
+    writeMeta(meta);
+    return closed;
+  }
+
+  function finish(status, outcome = {}) {
+    clearInterval(cancelTimer);
+    clearInterval(flushTimer);
+    if (meta.finished_at) return;
+    meta.finished_at = nowIso();
+    meta.exit_code = outcome.exitCode ?? null;
+    meta.signal = outcome.signal ?? null;
+    meta.status = meta.phase = status;
+    meta.recovery.next_retry_at = null;
+    meta.health = status === "failed" ? "fatal" : "healthy";
+    if (status === "failed") {
+      meta.error ||= outcome.stallReason || outcome.recentStderr?.trim().slice(-500) ||
+        "Codex exited with code " + meta.exit_code + (meta.signal ? " (" + meta.signal + ")" : "");
+      meta.current_activity = meta.error;
+    } else {
+      if (status === "completed" && meta.error && !meta.warnings.includes(meta.error))
+        meta.warnings.push(meta.error);
+      meta.error = null;
+      meta.current_activity = status === "completed" ? "Completed" : "Cancelled by user";
+    }
+    try {
+      const text = fs.readFileSync(paths.lastMessage, "utf8").trim();
+      if (text) meta.last_message_preview = truncate(text, 300);
+    } catch { /* No final message. */ }
+    try { writeMeta(meta); } catch (err) { meta.warnings.push(err.message); }
+    job.resolveDone(meta);
+  }
+
+  async function supervise() {
+    const recovery = meta.recovery;
+    while (!checkCancel()) {
+      const outcome = await launchAttempt();
+      if (checkCancel()) return finish("cancelled", outcome);
+      if (outcome.spawnError) {
+        meta.error = "Failed to spawn codex: " + outcome.spawnError.message;
+        return finish("failed", outcome);
+      }
+      if (!outcome.stallReason && !job.turnFailed && outcome.exitCode === 0) return finish("completed", outcome);
+      const failure = classifyFailure({ meta, ...outcome });
+      const reason = outcome.stallReason || failure;
+      if (!reason || failure === "fatal" || recovery.attempts >= maxAutoRetries)
+        return finish("failed", outcome);
+
+      const attempt = ++recovery.attempts;
+      const delay = Math.round(baseDelay * 2 ** (attempt - 1) * (0.9 + Math.random() * 0.2));
+      meta.pid = null;
+      meta.phase = meta.health = "recovering";
+      meta.error = null;
+      meta.current_activity = "Waiting for automatic recovery " + attempt + "/" + maxAutoRetries;
+      recovery.last_reason = reason;
+      recovery.next_retry_at = new Date(Date.now() + delay).toISOString();
+      recovery.history.push({ attempt, reason, at: nowIso(), delay_ms: delay, exit_code: outcome.exitCode });
+      appendTimeline(job, "AUTO_RECOVER", meta.current_activity, reason);
+      writeMeta(meta);
+      try {
+        await sleep(delay, undefined, { signal: controller.signal });
+      } catch (err) {
+        if (!job.cancelRequested) throw err;
+      }
+    }
+    finish("cancelled");
+  }
+
+  supervise().catch(err => {
+    if (job.child) void killProcessTree(job.child.pid);
+    if (meta.finished_at) return;
+    meta.error = err.message;
+    finish("failed");
+  });
   return job;
 }
 
@@ -912,7 +1040,7 @@ function buildCommonOptions({ model, reasoning_effort, worktree, skip_git_repo_c
 
 async function getCodexVersion() {
   try {
-    const { stdout } = await execFileAsync(CODEX_BIN, ["--version"], {
+    const { stdout } = await execFileAsync(executable, binaryArgs(["--version"]), {
       windowsHide: true,
       shell: NEEDS_WINDOWS_SHELL,
       timeout: 5000,
@@ -1065,8 +1193,16 @@ async function handleCodexStart(args) {
     "-",
   ];
 
+  const origin = coordinator(args);
+  const normalize = dir => process.platform === "win32" ? path.resolve(dir).toLowerCase() : path.resolve(dir);
+  const similar = [...activeJobs.values()].map(j => j.meta)
+    .filter(m => m.status === "running" && m.coordinator_id === origin.coordinator_id &&
+      normalize(m.cwd) === normalize(cwd))
+    .map(({ job_id, label, phase, health, started_at, current_activity }) => ({
+      job_id, label, phase, health, elapsed: formatDurationMs(Date.now() - Date.parse(started_at)), current_activity,
+    }));
   const job = spawnCodexJob({
-    origin: coordinator(args),
+    origin,
     mode: "exec",
     args: cliArgs,
     cwd,
@@ -1087,7 +1223,9 @@ async function handleCodexStart(args) {
     label: job.meta.label,
     started_at: job.meta.started_at,
     log_dir: job.meta.log_dir,
-    hint: "Use codex_status or codex_logs to check live progress, codex_result to retrieve final output, or codex_cancel to stop.",
+    wait_command: buildWaitCommand(job.meta.job_id),
+    hint: waitHint,
+    ...(similar.length ? { active_similar_jobs: similar } : {}),
   };
 }
 
@@ -1178,6 +1316,8 @@ async function handleCodexReview(args) {
     scope,
     started_at: job.meta.started_at,
     log_dir: job.meta.log_dir,
+    wait_command: buildWaitCommand(job.meta.job_id),
+    hint: waitHint,
   };
 }
 
@@ -1256,6 +1396,8 @@ async function handleCodexResume(args) {
     ...jobOrigin(job.meta),
     started_at: job.meta.started_at,
     log_dir: job.meta.log_dir,
+    wait_command: buildWaitCommand(job.meta.job_id),
+    hint: waitHint,
   };
 }
 
@@ -1288,6 +1430,7 @@ async function handleCodexStatus(args) {
       mode: meta.mode,
       status: meta.status,
       pid: meta.pid,
+      ...telemetry(meta),
       pid_alive: meta.status === "running" ? isPidAlive(meta.pid) : false,
       session_id: meta.session_id,
       cwd: meta.cwd,
@@ -1343,12 +1486,15 @@ async function handleCodexStatus(args) {
     jobs: sorted.map((m) => {
       const startMs = Date.parse(m.started_at);
       const endMs = m.finished_at ? Date.parse(m.finished_at) : Date.now();
+      const { phase, health, idle_seconds } = telemetry(m);
       return {
         job_id: m.job_id,
         ...jobOrigin(m),
         label: m.label,
         mode: m.mode,
         status: m.status,
+        phase, health, idle_seconds,
+        recovery_attempts: m.recovery?.attempts ?? 0,
         elapsed: formatDurationMs(endMs - startMs),
         session_id: m.session_id,
         cwd: m.cwd,
@@ -1510,7 +1656,7 @@ async function handleCodexResult(args, progressToken) {
 
   const startMs = Date.parse(meta.started_at);
   const endMs = meta.finished_at ? Date.parse(meta.finished_at) : Date.now();
-  const includeGit = args.include_git_diff_stat !== false;
+  const includeGit = meta.status !== "running" && args.include_git_diff_stat !== false;
   const git = includeGit ? await getGitSummary(meta.cwd) : null;
   const touched = Array.isArray(meta.files_touched) ? meta.files_touched : [];
 
@@ -1543,11 +1689,16 @@ async function handleCodexResult(args, progressToken) {
         }
       : {}),
     ...(git ? { git_summary: git } : {}),
-    ...(meta.status === "running"
-      ? {
-          note: "Job is still running. Call codex_status / codex_logs, or codex_result again with wait_seconds.",
-        }
-      : {}),
+    ...telemetry(meta),
+    current_activity: meta.current_activity,
+    ...(meta.status === "running" ? {
+      wait_command: buildWaitCommand(meta.job_id),
+      recommended_action: "wait_via_background_watcher",
+      next_poll_after_seconds: 60,
+    } : ["failed", "interrupted"].includes(meta.status) ? {
+      recoverable_with_resume: Boolean(meta.session_id),
+      recommended_action: meta.session_id ? "codex_resume" : "inspect_logs",
+    } : { recommended_action: "done" }),
   };
 }
 
@@ -1569,17 +1720,24 @@ async function handleCodexCancel(args) {
   }
 
   if (active) {
-    active.cancelRequested = true;
-  }
-  await killProcessTree(meta.pid);
-
-  if (active) {
-    await Promise.race([
-      active.donePromise,
-      new Promise((r) => setTimeout(r, 3000)),
-    ]);
+    active.cancel();
+    await active.donePromise;
   } else {
-    meta.status = "cancelled";
+    fs.writeFileSync(path.join(jobDirOf(jobId), "cancel.requested"), "");
+    // Let the owning supervisor serialize cancellation with a possible relaunch.
+    if (isPidAlive(meta.supervisor_pid)) {
+      for (let i = 0; i < 30; i++) {
+        await sleep(100);
+        const latest = readMeta(jobId);
+        if (latest && latest.status !== "running") {
+          return { job_id: jobId, status: latest.status, cancelled: latest.status === "cancelled", pid: latest.pid };
+        }
+      }
+    }
+    await killProcessTree(meta.pid);
+    meta.status = meta.phase = "cancelled";
+    meta.health = "healthy";
+    if (meta.recovery) meta.recovery.next_retry_at = null;
     meta.finished_at = nowIso();
     meta.current_activity = "Cancelled by user";
     writeMeta(meta);
@@ -2012,15 +2170,25 @@ rl.on("line", (line) => {
 
 rl.on("close", () => {
   stdinClosed = true;
+  if (pendingRequests) cleanupOnExit();
   maybeExitAfterStdinClose();
 });
 
 // Clean up active child processes on exit
 function cleanupOnExit() {
   for (const job of activeJobs.values()) {
-    if (job.meta.status === "running" && job.meta.pid) {
+    if (job.meta.status === "running") {
+      job.cancelRequested = true;
+      job.abortBackoff();
+      job.meta.status = job.meta.phase = "interrupted";
+      job.meta.health = "fatal";
+      job.meta.finished_at = nowIso();
+      job.meta.recovery.next_retry_at = null;
+      job.meta.current_activity = "Supervisor stopped";
+      try { writeMeta(job.meta); } catch {}
+      job.resolveDone(job.meta);
+      if (!job.meta.pid) continue;
       try {
-        job.cancelRequested = true;
         if (process.platform === "win32") {
           spawn("taskkill", ["/PID", String(job.meta.pid), "/T", "/F"], {
             windowsHide: true,

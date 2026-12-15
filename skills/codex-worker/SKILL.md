@@ -33,7 +33,6 @@ Follow these rules so delegating to Codex genuinely saves the main agent's conte
 - **Delegate heavy work, do tiny edits yourself**: Use Codex for multi-file implementation, refactoring, iterative build/test debugging, and deep code reviews. Handle small 1-file / few-line edits directly.
 - **Do not double-read the codebase**: Give Codex the goal, entry file paths, constraints, and verification commands. Do **not** read large source files into your own context just to paste them into `codex_start` — let Codex read them in its own isolated context.
 - **Request concise final summaries**: Ask Codex in the prompt to end with a brief structured summary (modified files, verification results, remaining risks) instead of dumping full file contents.
-- **Never tight-loop poll `codex_status`**: For short jobs, call `codex_result(job_id, wait_seconds=60..120)` once. For long jobs, pause and wait for the user or wait several minutes between checks (`include_git_diff_stat` defaults to `false` to keep status checks lightweight).
 - **Prefer `timeline` logs**: Only call `codex_logs(mode="stderr")` or `mode="raw"` when debugging failures. If `codex_result` or `codex_logs` reports `truncated: true`, inspect the returned `final_message_file` / `log_file` selectively rather than requesting huge outputs repeatedly.
 
 ## Recommended Workflow
@@ -53,9 +52,9 @@ Always give Codex enough concrete context so it executes cleanly on the first tr
 - **Prompt structure**: State the goal, target files/modules, constraints, and verification commands Codex should run before finishing.
 
 ### 3. Report Progress Without Spamming
-- After `codex_start` or `codex_review`:
-  - For quick tasks (< 1–2 min), call `codex_result(job_id, wait_seconds=90)` once instead of polling.
-  - For longer tasks, report the `job_id` and label to the user, or continue your own parallel work. Do **not** tight-loop poll `codex_status`.
+- After `codex_start`, `codex_review` or `codex_resume`, launch the returned `wait_command` with AGY background `run_command` (`WaitMsBeforeAsync: 500`). End your turn and wait for wakeup. On timeout, rearm the watcher for unfinished jobs.
+- Never tight-loop poll `codex_result` or `codex_status`. During `reconnecting`, `degraded_https` or `recovering`, keep waiting and never start a duplicate blank worker.
+- For manual recovery with a `session_id`, use `codex_cancel(job_id)` if still active, then `codex_resume(job_id=..., prompt="Continue unfinished work")` after termination.
 - Whenever the user asks *"how is Codex doing?"* or *"show Codex logs"*:
   - Call `codex_status(job_id)` (or `codex_status()` if they didn't specify a job) and optionally `codex_logs(job_id, mode="timeline", tail=20)`.
   - Summarize in plain language: **status, elapsed time, current activity, and recent key commands/file edits** (only pass `include_git_diff_stat: true` when the user specifically wants live diff stats before completion).
