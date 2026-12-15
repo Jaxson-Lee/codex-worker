@@ -181,7 +181,7 @@ function createWorkersTreeProvider({ vscode = require("vscode"), store, diffServ
         /failed|exit[ =:]+[1-9]/i.test(e.summary));
       const icon = failed ? "error" : e.kind.startsWith("MCP_") ? "tools" : EVENT_ICONS[e.kind] || "history";
       const item = row(formatTimelineLine(e), null, icon);
-      item.command = command("openLogs", job);
+      item.command = command("openDetails", job, "activity");
       return item;
     });
     const files = changes.files.map(file => {

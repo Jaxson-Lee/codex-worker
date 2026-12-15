@@ -200,7 +200,13 @@
       },
       {
         "command": "codexWorker.openLogs",
-        "title": "Open Logs",
+        "title": "Open Activity Logs",
+        "category": "Codex Worker",
+        "icon": "$(list-tree)"
+      },
+      {
+        "command": "codexWorker.openOutputChannel",
+        "title": "Open Raw Output Panel",
         "category": "Codex Worker",
         "icon": "$(output)"
       },
@@ -348,24 +354,29 @@
           "group": "navigation@1"
         },
         {
+          "command": "codexWorker.openOutputChannel",
+          "when": "view == codexWorker.jobsView && viewItem =~ /^codexJob(Running|Failed|Done)/",
+          "group": "navigation@2"
+        },
+        {
           "command": "codexWorker.openStderr",
           "when": "view == codexWorker.jobsView && viewItem =~ /^codexJob.*Stderr/",
-          "group": "navigation@2"
+          "group": "navigation@3"
         },
         {
           "command": "codexWorker.openRawEvents",
           "when": "view == codexWorker.jobsView && viewItem =~ /^codexJob(Running|Failed|Done)/",
-          "group": "navigation@3"
+          "group": "navigation@4"
         },
         {
           "command": "codexWorker.openResult",
           "when": "view == codexWorker.jobsView && viewItem =~ /^codexJob.*Result/",
-          "group": "navigation@4"
+          "group": "navigation@5"
         },
         {
           "command": "codexWorker.openJobDirectory",
           "when": "view == codexWorker.jobsView && viewItem =~ /^codexJob(Running|Failed|Done)/",
-          "group": "navigation@5"
+          "group": "navigation@6"
         },
         {
           "command": "codexWorker.resumeJob",
@@ -440,6 +451,10 @@
         },
         {
           "command": "codexWorker.openLogs",
+          "when": "false"
+        },
+        {
+          "command": "codexWorker.openOutputChannel",
           "when": "false"
         },
         {

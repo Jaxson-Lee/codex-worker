@@ -66,6 +66,7 @@ function mockHost(jobsDir, cwd) {
             postMessage(message) { panel.state = message; return true; },
           },
           onDidDispose(fn) { panel.dispose = fn; },
+          reveal() {},
         };
         panels.push(panel);
         return panel;
@@ -245,9 +246,12 @@ test("entrypoint loads on-disk jobs, filters, streams logs and disposes resource
   await host.run("openStderr", job);
   assert.match(messages[0], /last-message.md/);
   assert.match(messages[1], /stderr.log/);
-  for (let i = 0; i < 8; i++) await host.run("openLogs", store.getJob("job" + i));
   await host.run("openLogs", job);
-  await host.run("openLogs", store.getJob("job8"));
+  await new Promise(resolve => setTimeout(resolve, 200));
+  assert.equal(host.panels[0].state.tab, "activity");
+  for (let i = 0; i < 8; i++) await host.run("openOutputChannel", store.getJob("job" + i));
+  await host.run("openOutputChannel", job);
+  await host.run("openOutputChannel", store.getJob("job8"));
   assert.equal(channels[0].lines.length, 1);
   assert.match(channels[0].lines[0], /hello/);
   assert.equal(channels[1].closed, true);

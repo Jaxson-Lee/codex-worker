@@ -66,7 +66,7 @@
   }
   function renderHeader() {
     const badge = el("span"), strip = el("div", "", "muted");
-    const actions = row(button("Open Logs", "openLogs"), button("Open Folder", "openJobDir"));
+    const actions = row(button("Raw Output", "openLogs"), button("Open Folder", "openJobDir"));
     if (active && !payload.cancelling) actions.prepend(button("Cancel", "cancel"));
     if (payload.hasResult) actions.append(button("Open Result MD", "openResultFile"));
     header.replaceChildren(el("div", [m.workspace_name || m.cwd, m.coordinator_name || m.coordinator_id]
