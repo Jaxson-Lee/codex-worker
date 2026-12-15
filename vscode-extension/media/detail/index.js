@@ -104,7 +104,7 @@
       main.append(section);
     }
     const tokens = usage?.total_tokens ?? (usage ? (usage.input_tokens || 0) + (usage.output_tokens || 0) : null);
-    main.append(group("stats", ...[["Commands", stats.commands], ["Files", m.files_touched?.length ?? files.length],
+    main.append(group("stats", ...[["Commands", stats.commands], ["Files", Math.max(files.length, m.changes_count || 0, m.files_touched?.length || 0)],
       ["Turns", stats.turns], ["Tokens", tokens]].map(([name, value]) =>
       group("card", el("span", name, "muted"), el("strong", value?.toLocaleString() ?? "—")))));
     const t = m.transport || {}, r = m.recovery || {};

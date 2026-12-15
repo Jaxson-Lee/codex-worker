@@ -918,6 +918,11 @@ async function captureChanges(job, signal) {
   }, null, 2));
   meta.changes_count = files.length;
   meta.has_task_snapshots = files.length > 0;
+  for (const f of files) {
+    if (f.path && !meta.files_touched.includes(f.path)) {
+      meta.files_touched.push(f.path);
+    }
+  }
   if (meta.change_attribution !== "worktree") meta.change_attribution = files.length ? "snapshot" : "git";
 }
 
@@ -1185,7 +1190,7 @@ function spawnCodexJob({
     clearInterval(flushTimer);
     if (meta.finished_at) return;
     resolveStarted();
-    await boundedCapture(job, captureChanges, 2500);
+    await boundedCapture(job, captureChanges, 8000);
     job.baseline = job.dirty = null;
     if (meta.finished_at) return;
     meta.finished_at = nowIso();
@@ -1213,7 +1218,7 @@ function spawnCodexJob({
   }
 
   async function supervise() {
-    await boundedCapture(job, captureBaseline, 1200);
+    await boundedCapture(job, captureBaseline, 4000);
     const recovery = meta.recovery;
     while (!checkCancel()) {
       const outcome = await launchAttempt();
