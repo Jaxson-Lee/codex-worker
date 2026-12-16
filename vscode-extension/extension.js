@@ -182,6 +182,10 @@ function activateWithVscode(context, vscode) {
       if (prompt?.trim()) return launch(controlClient.resumeJob(jobOf(item), prompt.trim()));
     },
     retryJob: item => launch(controlClient.retryJob(jobOf(item))),
+    pruneOldJobs: async () => {
+      await store.refresh(true);
+      return controlClient.pruneOldJobs(store.getThreads(), config().get("keepFinishedPerWorkspace", 20));
+    },
     clearCompleted: () => controlClient.clearCompletedJobs(store.getScopedJobs()),
   };
   for (const [name, key] of Object.entries({ copyJobId: "job_id", copySessionId: "session_id", copyCoordinatorId: "coordinator_id" })) {

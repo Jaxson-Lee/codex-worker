@@ -13,6 +13,10 @@ Use the `codex-worker` MCP tools to treat local Codex as an asynchronous special
 
 ## Available MCP Tools
 
+For multi-step, wave, or module plans, the AGY coordinator should pass `task_name`, `wave`, and `mod` on `codex_start`, `codex_review`, and `codex_resume`. For example, use `task_name: "Desktop Chat UX"`, `wave: "Wave 1"`, `mod: "Mod A"`, and a short `label: "Control Plane"`. Keep grouping prefixes out of the label. Resumes inherit omitted fields from the parent.
+
+Automatic retention keeps the 20 newest finished worker threads per workspace by default. Running and queued threads are protected. Set `CODEX_WORKER_KEEP_FINISHED_PER_WORKSPACE` to 1–500 to change the limit or 0 to disable pruning. Codex session files are unaffected.
+
 Always pass both fields to `codex_start`, `codex_review` and `codex_resume`. Set `coordinator_id` to the current Antigravity Conversation ID from system context and `coordinator_name` to a short, human-readable conversation title such as "Auth Refactor".
 
 | Tool | Purpose |

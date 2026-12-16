@@ -29,6 +29,7 @@ import {
   resolveSafeJobDir, isPidAlive, readJsonSafe, writeJsonAtomic, withJobLock,
   cancel, steer, steerAck, queue, queuedItems,
 } from "./control-protocol.mjs";
+import { pruneOldThreads } from "./retention.mjs";
 
 import { walkThreadChain, summarizeInterventions, checkResumeGuard, isUserStop } from "./thread-chain.mjs";
 
@@ -45,12 +46,23 @@ const COORDINATOR_ID = (
 )?.slice(0, 64) || `agy-${new Date(COORDINATOR_STARTED_AT).toTimeString().slice(0, 5).replace(":", "")}-${crypto.randomBytes(2).toString("hex")}`;
 
 const coordinatorProperties = {
+  task_name: { type: "string", maxLength: 80, description: "Feature or task group." },
+  wave: { type: "string", maxLength: 80, description: "Plan stage, e.g. Wave 1." },
+  mod: { type: "string", maxLength: 80, description: "Module badge, e.g. Mod A." },
   coordinator_id: { type: "string", description: "Current Antigravity Conversation ID." },
   coordinator_name: { type: "string", description: "Short title of the current Antigravity conversation." },
 };
 
+function hierarchy(args, previous) {
+  return Object.fromEntries(["task_name", "wave", "mod"].map(key => {
+    const value = args[key] ?? previous?.[key];
+    return [key, typeof value === "string" ? value.trim().slice(0, 80).trimEnd() || null : null];
+  }));
+}
+
 function coordinator(args, previous) {
   return {
+    ...hierarchy(args, previous),
     coordinator_id: String(args.coordinator_id ?? previous?.coordinator_id ?? "").trim().slice(0, 64) || COORDINATOR_ID,
     coordinator_name: String(args.coordinator_name ?? previous?.coordinator_name ?? "").trim().slice(0, 80) || null,
   };
@@ -87,6 +99,7 @@ async function lookupCoordinatorName(meta) {
 
 function jobOrigin(meta) {
   return {
+    ...hierarchy(meta),
     coordinator_id: meta.coordinator_id || null,
     coordinator_name: meta.coordinator_name || null,
     workspace_name: meta.workspace_name || path.basename(meta.cwd || "") || meta.cwd || null,
@@ -507,7 +520,37 @@ function reconcilePersistedJobsOnStartup() {
 }
 
 const isServer = process.argv[1] && path.relative(process.argv[1], fileURLToPath(import.meta.url)) === "";
-if (isServer) reconcilePersistedJobsOnStartup();
+const configuredKeep = Number(process.env.CODEX_WORKER_KEEP_FINISHED_PER_WORKSPACE?.trim() || 20);
+const keepPerWorkspace = Number.isInteger(configuredKeep) && configuredKeep >= 0
+  ? Math.min(configuredKeep, 500) : 20;
+let pruning = false;
+let pruneRequested = false;
+const pruneExclusions = new Set();
+function schedulePrune(meta) {
+  if (!keepPerWorkspace) return;
+  for (const id of [meta?.job_id, meta?.parent_job_id, meta?.root_job_id])
+    if (id) pruneExclusions.add(id);
+  pruneRequested = true;
+  if (pruning) return;
+  pruning = true;
+  setImmediate(async () => {
+    try {
+      while (pruneRequested) {
+        pruneRequested = false;
+        await pruneOldThreads(JOBS_ROOT, { keepPerWorkspace, excludeJobIds: pruneExclusions });
+      }
+    } catch (err) {
+      console.error("Worker retention failed:", err.message);
+    } finally {
+      pruneExclusions.clear();
+      pruning = false;
+    }
+  });
+}
+if (isServer) {
+  reconcilePersistedJobsOnStartup();
+  schedulePrune();
+}
 
 function appendTimeline(job, kind, summary, detail, data) {
   const entry = {
@@ -1277,6 +1320,7 @@ function spawnCodexJob({
       try {
         successor = spawnContinuation(meta, steering ? "steer" : "queue",
           steering ? request.prompt : items[0].prompt, {
+            ...hierarchy(steering ? request : items[0], meta),
             actor: "user", intervention_kind: steering ? "user_steer" : "user_queue",
             pending: steering ? items : items.slice(1),
           });
@@ -1374,6 +1418,7 @@ function spawnCodexJob({
     meta.error = err.message;
     finish("failed");
   });
+  schedulePrune(meta);
   return job;
 }
 
@@ -1421,7 +1466,7 @@ function spawnContinuation(parent, action, input, options) {
     : ["exec", "--json", "--color", "never", "-C", path.resolve(cwd), "-s", sandbox,
        "-o", "__LAST_MESSAGE_PATH__", ...common, "-"];
   return spawnCodexJob({
-    origin: { ...coordinator({}, parent), coordinator_started_at },
+    origin: { ...coordinator(options, parent), coordinator_started_at },
     mode: resume ? "resume" : "exec", label: action, args, cwd, prompt, sandbox, model,
     worktreePath: parent.change_attribution === "worktree" ? cwd : undefined,
     reasoning_effort, parent_job_id: parentId, initial_session_id: resume ? session_id : null,
@@ -1450,6 +1495,7 @@ export function launchLocalJob(action, parentId, input, options = {}) {
       input = pending.shift().prompt;
     }
     const child = spawnContinuation(parent, action, input, {
+      ...options,
       actor, pending, intervention_kind: options.intervention_kind ??
         (orphan ? "user_" + action : actor === "user" ? "user_followup" : null),
     });
@@ -2160,6 +2206,7 @@ async function handleCodexResult(args, progressToken) {
   return {
     job_id: meta.job_id,
     requested_job_id: requested,
+    ...hierarchy(meta),
     ...threadStatus(meta, thread),
     thread_interventions: thread.interventions,
     user_interventions: thread.interventions,

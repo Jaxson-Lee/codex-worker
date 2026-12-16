@@ -20,6 +20,22 @@ const thread = { threadKey: "session", rootJob: first, latestJob: latest, jobs: 
 const state = (store, options = {}) => buildSidebarPayload({ vscode, store, config: { get: key => options[key] } });
 const cards = payload => payload.workspaces.flatMap(w => w.sessions.flatMap(s => s.threads));
 
+test("optional levels, rollups and expansion follow workspace activity", () => {
+  const jobs = [job("a", "/here", { task_name: "Old", wave: "W", mod: "Mod B" }),
+    job("b", "/here", { task_name: "Old" }), job("c", "/here", { wave: "W", status: "failed" }),
+    job("d", "/here"), job("e", "/here", { coordinator_id: "new", started_at: "2026-05-01" })];
+  const [recent, older] = state({ getVisibleJobs: () => jobs }).workspaces[0].sessions;
+  assert.ok(recent.defaultExpanded && older.defaultExpanded);
+  assert.deepEqual(older.nodes.map(n => n.kind), ["task", "wave", "thread"]);
+  const [task, wave] = older.nodes;
+  assert.equal(task.defaultExpanded, false);
+  assert.equal(task.doneCount, 2);
+  assert.equal(task.children[0].children[0].thread.modColorIndex, 1);
+  assert.equal(task.children[1].kind, "thread");
+  assert.ok(wave.defaultExpanded && wave.failedCount === 1);
+  assert.equal(older.threads.length, 4);
+});
+
 test("fresh 16-byte nonce, local assets and restrictive CSP", () => {
   const seen = new Set();
   for (let i = 0; i < 8; i++) {
@@ -155,6 +171,11 @@ test("client renders literal text, persists collapse, ticks locally and routes d
   const payload = state({ getThreads: () => [thread] });
   render(payload);
   assert.ok(main.find(latest.meta.current_activity));
+  assert.ok(main.find("1 running · 0/1 done"));
+  main.querySelector(".branch-header").click();
+  render(payload);
+  assert.equal(main.querySelector(".branch-children").hidden, true);
+  main.querySelector(".branch-header").click();
   const timer = main.querySelector(".timer"), before = timer.textContent;
   now += 1000;
   tick();

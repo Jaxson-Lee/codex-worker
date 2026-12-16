@@ -5,9 +5,10 @@
   const main = document.querySelector(".ws-container");
   const saved = api.getState() || {};
   const collapsed = new Set(saved.collapsed || []);
+  const overrides = new Map(saved.branches || []);
   const clocks = new Map();
   const send = (type, args) => api.postMessage({ type, ...args });
-  const save = () => api.setState({ ...saved, collapsed: [...collapsed] });
+  const save = () => api.setState({ ...saved, collapsed: [...collapsed], branches: [...overrides] });
 
   function add(parent, tag, cls, text) {
     const node = document.createElement(tag);
@@ -46,6 +47,7 @@
     const open = button(row, null, () => send("openThread", { threadKey, jobId }), "open");
     open.dataset.focus = "open:" + jobId;
     const heading = add(open, "span", "heading");
+    if (card.mod) add(heading, "span", "mod-badge mod-c-" + card.modColorIndex, card.mod).title = card.mod;
     add(heading, "strong", "title", card.title).title = card.title;
     const status = add(heading, "span", "pill status", displayState.label);
     status.dataset.state = displayState.state;
@@ -63,6 +65,35 @@
     button(tools, "Copy ID", () => send("copyText", { text: jobId }));
     if (threadKey !== card.rootJobId) button(tools, "Copy session", () => send("copyText", { text: threadKey }));
     for (const tool of tools.children) tool.dataset.focus = tool.textContent + ":" + jobId;
+  }
+
+  function renderNode(parent, node) {
+    if (node.kind === "thread") return renderCard(parent, node.thread);
+    const group = add(parent, "div", "branch " + node.kind);
+    let expanded = overrides.get(node.id) ?? node.defaultExpanded ?? true;
+    const header = button(group, null, () => {
+      expanded = !expanded;
+      overrides.set(node.id, expanded);
+      update();
+      save();
+    }, "branch-header");
+    header.dataset.focus = "branch:" + node.id;
+    header.title = [node.name, node.shortId].filter(Boolean).join(" · ");
+    const arrow = add(header, "span", "arrow");
+    add(header, "span", "title", node.name);
+    const progress = [node.runningCount && node.runningCount + " running",
+      node.failedCount && node.failedCount + " failed",
+      node.interruptedCount && node.interruptedCount + " interrupted",
+      (node.doneCount || !(node.failedCount || node.interruptedCount)) && node.doneCount + "/" + node.totalCount + " done"];
+    add(header, "span", "pill rollup", progress.filter(Boolean).join(" · "));
+    const children = add(group, "div", "branch-children");
+    function update() {
+      children.hidden = !expanded;
+      header.setAttribute("aria-expanded", String(expanded));
+      arrow.textContent = expanded ? "▾" : "▸";
+    }
+    update();
+    for (const child of node.nodes || node.children) renderNode(children, child);
   }
 
   function renderWorkspace(ws, flat) {
@@ -88,8 +119,8 @@
     }
     update();
     for (const session of ws.sessions) {
-      if (!flat) add(body, "h2", "session", session.name).title = session.shortId || session.name;
-      for (const card of session.threads) renderCard(body, card);
+      if (!flat && session.nodes) renderNode(body, session);
+      else for (const card of session.threads) renderCard(body, card);
     }
   }
 

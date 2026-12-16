@@ -89,6 +89,13 @@
           "default": "workspace-session",
           "description": "Group workers by workspace and main session, or show a flat list."
         },
+        "codexWorker.keepFinishedPerWorkspace": {
+          "type": "number",
+          "default": 20,
+          "minimum": 1,
+          "maximum": 500,
+          "description": "Number of newest finished threads to keep in each workspace when pruning old jobs."
+        },
         "codexWorker.onlyCurrentWorkspace": {
           "type": "boolean",
           "default": false,
@@ -187,6 +194,11 @@
         "title": "Open Settings",
         "category": "Codex Worker",
         "icon": "$(settings-gear)"
+      },
+      {
+        "command": "codexWorker.pruneOldJobs",
+        "title": "Prune Old Finished Jobs",
+        "icon": "$(archive)"
       },
       {
         "command": "codexWorker.clearCompleted",
@@ -337,6 +349,11 @@
           "command": "codexWorker.openSettings",
           "when": "view == codexWorker.workersView",
           "group": "actions@8"
+        },
+        {
+          "command": "codexWorker.pruneOldJobs",
+          "when": "view == codexWorker.workersView",
+          "group": "navigation@3"
         },
         {
           "command": "codexWorker.clearCompleted",

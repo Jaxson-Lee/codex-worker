@@ -3,7 +3,7 @@
 const path = require("node:path");
 const { randomBytes } = require("node:crypto");
 const { escapeHtml } = require("./markdownSafe");
-const { normalizedPath, isCurrentWorkspace, deriveDisplayState, computeIdleSeconds } = require("../data/jobStore");
+const { normalizedPath, isCurrentWorkspace, deriveDisplayState, computeIdleSeconds, hierarchyFields } = require("../data/jobStore");
 
 function buildSidebarHtml(webview, extensionUri, vscode) {
   const nonce = randomBytes(16).toString("base64");
@@ -44,6 +44,51 @@ function legacyThreads(store) {
   });
 }
 
+function buildTree(ws, session, flat) {
+  const branches = new Map();
+  function branch(kind, path, name, children) {
+    return { kind, id: JSON.stringify(path), name, children, runningCount: 0, doneCount: 0,
+      failedCount: 0, interruptedCount: 0, totalCount: 0, hasAttention: false, newestAt: 0 };
+  }
+  function count(node, card) {
+    node.totalCount++;
+    if (card.active) node.runningCount++;
+    if (card.displayState.state === "completed") node.doneCount++;
+    if (card.displayState.state === "failed") node.failedCount++;
+    if (card.displayState.state === "interrupted") node.interruptedCount++;
+    node.hasAttention ||= card.hasAttention;
+    node.newestAt = Math.max(node.newestAt, card.newest);
+  }
+  const base = [ws.key, session.key];
+  const root = branch("session", base, session.name, []);
+  for (const card of session.threads) {
+    let parent = root;
+    const path = [...base];
+    count(root, card);
+    if (!flat) {
+      for (const [kind, name] of [["task", card.taskName], ["wave", card.wave]]) {
+        if (!name) continue;
+        path.push(kind, name);
+        const id = JSON.stringify(path);
+        if (!branches.has(id)) {
+          const child = branch(kind, path, name, []);
+          branches.set(id, child);
+          parent.children.push(child);
+        }
+        parent = branches.get(id);
+        count(parent, card);
+      }
+    }
+    parent.children.push({ kind: "thread", thread: card });
+    delete card.newest;
+  }
+  for (const node of [root, ...branches.values()]) {
+    node.defaultExpanded = !!node.runningCount || node.hasAttention || node.newestAt === ws.newest;
+  }
+  const { children, ...summary } = root;
+  Object.assign(session, summary, { nodes: children });
+}
+
 function buildSidebarPayload({ store, vscode, config }) {
   config ||= vscode.workspace.getConfiguration("codexWorker");
   const filters = { statusFilter: store.getStatusFilter?.() || "all",
@@ -82,6 +127,7 @@ function buildSidebarPayload({ store, vscode, config }) {
     const displayState = deriveDisplayState(m, store.isCancelling?.(m.job_id));
     const end = active ? now : time(m.finished_at);
     ws.sessions.get(id).threads.push({
+      ...hierarchyFields(m, root), hasAttention: attention,
       newest, threadKey: thread.threadKey || m.session_id || m.root_job_id || root.job_id,
       rootJobId: thread.rootJobId || m.root_job_id || root.job_id, latestJobId: m.job_id,
       title: compact(m.label || root.label || m.job_id), displayState, active,
@@ -99,11 +145,11 @@ function buildSidebarPayload({ store, vscode, config }) {
   const workspaces = [...groups.values()].sort((a, b) => Number(!!b.runningCount) - Number(!!a.runningCount) ||
     Number(b.isCurrent) - Number(a.isCurrent) || b.newest - a.newest);
   for (const ws of workspaces) {
-    delete ws.newest;
     ws.sessions = [...ws.sessions.values()];
     for (const session of ws.sessions) session.threads.sort(order);
     ws.sessions.sort((a, b) => order(a.threads[0], b.threads[0]));
-    for (const session of ws.sessions) for (const card of session.threads) delete card.newest;
+    for (const session of ws.sessions) buildTree(ws, session, flat);
+    delete ws.newest;
   }
   const totals = store.getCounts?.();
   for (const key of Object.keys(counts)) counts[key] = totals?.[key] ?? counts[key];

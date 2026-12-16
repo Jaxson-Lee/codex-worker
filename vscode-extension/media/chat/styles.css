@@ -77,6 +77,31 @@ article { margin: 14px 0 32px; }
   font-size: .86em;
 }
 header .pill, .step small { margin-left: 8px; }
+header .mod-badge { margin-left: 8px; }
+.mod-badge {
+  display: inline-block;
+  vertical-align: middle;
+  max-width: 40%;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  padding: 1px 7px;
+  border-radius: 12px;
+  border: 1px solid var(--vscode-contrastBorder, transparent);
+  font-size: .9em;
+  font-weight: 700;
+  color: var(--ink);
+  background: var(--tint);
+}
+.vscode-dark .mod-badge, .vscode-high-contrast .mod-badge { color: var(--tint); background: var(--ink); }
+.mod-c-0 { --ink: #075569; --tint: #baf3ff; }
+.mod-c-1 { --ink: #14532d; --tint: #bbf7d0; }
+.mod-c-2 { --ink: #713f12; --tint: #fef08a; }
+.mod-c-3 { --ink: #581c87; --tint: #eed5ff; }
+.mod-c-4 { --ink: #881337; --tint: #fecdd3; }
+.mod-c-5 { --ink: #134e4a; --tint: #99f6e4; }
+.mod-c-6 { --ink: #312e81; --tint: #c7d2fe; }
+.mod-c-7 { --ink: #7c2d12; --tint: #fed7aa; }
 .text { white-space: pre-wrap; margin-top: 6px; }
 .preview { max-height: 19.2em; overflow: hidden; }
 .brief[open] + .preview { display: none; }

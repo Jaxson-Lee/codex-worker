@@ -13,6 +13,23 @@ function resolveJobsDir(dir) {
 }
 
 
+function modColorIndex(mod) {
+  const name = typeof mod === "string" ? mod.trim().toLowerCase() : "";
+  if (!name) return null;
+  const number = name.match(/\d+$/);
+  if (number) return (Number(number[0].slice(-3)) + 7) % 8;
+  const letter = name.match(/(?:^|[^a-z]|^mod)([a-z])$/);
+  if (letter) return (letter[1].charCodeAt(0) - 97) % 8;
+  return createHash("sha256").update(name).digest()[0] % 8;
+}
+
+function hierarchyFields(latest, root) {
+  const clean = value => typeof value === "string" && value.trim().slice(0, 80);
+  const field = key => clean(latest[key]) || clean(root[key]) || null;
+  const mod = field("mod");
+  return { taskName: field("task_name"), wave: field("wave"), mod, modColorIndex: modColorIndex(mod) };
+}
+
 function normalizedPath(cwd) {
   if (!cwd) return "";
   const full = path.resolve(cwd);
@@ -105,7 +122,7 @@ function indexThreads(jobs) {
     const rootJob = jobs.get(rootJobId) || ordered[0];
     const threadKey = tail.session_id || ordered.find(j => j.meta.session_id)?.meta.session_id || rootJobId;
     const thread = { threadKey, rootJobId, latestJobId: tail.job_id, jobs: ordered, rootJob, latestJob,
-      turnCount: ordered.length, queuedCount: tail.queued_count || 0,
+      ...hierarchyFields(tail, rootJob.meta), turnCount: ordered.length, queuedCount: tail.queued_count || 0,
       userIntervened: ordered.some(({ meta: m }) => m.actor === "user" || m.cancelled_by === "user" ||
         !!m.intervention_kind || m.queued_count > 0) };
     byKey.set(threadKey, thread);
@@ -154,7 +171,8 @@ function createJobStore({ vscode = require("vscode"), jobsDir, config, concurren
     const hash = createHash("sha256");
     hash.update(JSON.stringify([counts, diagnostics, filter, only, get("groupBy"), [...cancelling], [...unseen],
       [...jobs.values()].map(({ meta: m }) => [m.job_id, m.status, m.phase, m.session_id, m.root_job_id,
-        m.parent_job_id, m.queued_count, m.superseded_by_job_id, m.actor, m.intervention_kind, m.cancelled_by, m.cancel_reason]),
+        m.task_name, m.wave, m.mod, m.label, m.parent_job_id, m.queued_count, m.superseded_by_job_id,
+        m.actor, m.intervention_kind, m.cancelled_by, m.cancel_reason]),
       running.map(({ meta }) => [meta.job_id, meta.current_activity, meta.health])]));
     for (const job of visible) {
       // Terminal job objects are reused until their stat signature changes.
@@ -322,4 +340,5 @@ function createJobStore({ vscode = require("vscode"), jobsDir, config, concurren
   };
 }
 
-module.exports = { createJobStore, resolveJobsDir, normalizedPath, isCurrentWorkspace, computeIdleSeconds, deriveDisplayState, STATUS_META };
+module.exports = { createJobStore, resolveJobsDir, normalizedPath, isCurrentWorkspace, computeIdleSeconds,
+  deriveDisplayState, STATUS_META, hierarchyFields, modColorIndex };

@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { EventEmitter } from "node:events";
 import { setTimeout as delay } from "node:timers/promises";
-import { createJobStore, deriveDisplayState } from "../vscode-extension/src/data/jobStore.js";
+import { createJobStore, deriveDisplayState, modColorIndex } from "../vscode-extension/src/data/jobStore.js";
 import { createJobWatcher } from "../vscode-extension/src/data/jobWatcher.js";
 import { createTranscriptBuilder } from "../vscode-extension/src/data/transcriptBuilder.js";
 import { createDiffService } from "../vscode-extension/src/services/diffService.js";
@@ -40,6 +40,61 @@ async function fixture(t) {
   }
   return { root, store, vscode, diffService, put, write };
 }
+
+test("hierarchy inherits per field and palette slots agree with chat", async t => {
+  for (let i = 0; i < 8; i++) {
+    assert.equal(modColorIndex("Mod " + "ABCDEFGH"[i]), i);
+    assert.equal(modColorIndex(String(i + 1)), i);
+  }
+  assert.equal(modColorIndex("General"), modColorIndex(" General "));
+  const { store, put, diffService } = await fixture(t);
+  await put("root", { task_name: " Task ", wave: "W1", mod: "Mod G" });
+  await put("child", { parent_job_id: "root", wave: "W2", started_at: stamp(4) });
+  await store.refresh();
+  const thread = store.getThreadByJobId("child");
+  const payload = await createTranscriptBuilder({ diffService }).buildThreadPayload(thread, { store });
+  for (const item of [thread, payload])
+    assert.deepEqual([item.taskName, item.wave, item.mod, item.modColorIndex], ["Task", "W2", "Mod G", 6]);
+});
+
+test("prune rejects an out-of-root member before deleting any part of its thread", async t => {
+  const { store, put, vscode, root } = await fixture(t);
+  await put("first");
+  await put("child", { parent_job_id: "first", started_at: stamp(1) });
+  await put("recent", { started_at: stamp(3) });
+  await store.refresh();
+  const threads = store.getThreads();
+  const chain = threads.find(thread => thread.rootJobId === "first");
+  chain.jobs = chain.jobs.map(job => job.meta.job_id === "child"
+    ? { ...job, dir: path.resolve(root, "..", "child") } : job);
+  vscode.window.showWarningMessage = async () => "Delete";
+  const client = createControlClient({ store, vscode });
+  await assert.rejects(client.pruneOldJobs(threads, 1), /Invalid job directory/);
+  await fs.access(path.join(root, "first", "meta.json"));
+  await fs.access(path.join(root, "child", "meta.json"));
+});
+
+test("prune protects live, running and queued jobs and rechecks resumes after confirmation", async t => {
+  const { store, put, write, vscode } = await fixture(t);
+  await put("a");
+  await put("b", { parent_job_id: "a", started_at: stamp(10) });
+  await put("new", { started_at: stamp(5) });
+  await put("live", { pid: process.pid });
+  await put("q");
+  await write("q", "queue.json", { items: [{}] });
+  await put("race");
+  await put("other", { cwd: "/elsewhere" });
+  await store.refresh();
+  const client = createControlClient({ store, vscode });
+  vscode.window.showWarningMessage = async (msg, options, action) => {
+    assert.equal(options.modal, true);
+    assert.match(msg, /2 finished threads \(3 job folders\)/);
+    await put("resume", { status: "running", parent_job_id: "race" });
+    return action;
+  };
+  assert.equal(await client.pruneOldJobs(store.getThreads(), 1), 2);
+  assert.deepEqual(store.getAllJobs().map(j => j.meta.job_id).sort(), ["live", "new", "other", "q", "race", "resume"]);
+});
 
 test("display states distinguish user stop, steering and ordinary cancellation", () => {
   const steering = deriveDisplayState({ status: "running", phase: "steering", health: "stalled" });
@@ -85,13 +140,13 @@ test("queue fallback and hidden job metadata trigger changes without duplicate n
   let count = 0;
   store.onDidChange(() => count++);
   for (const [key, value] of Object.entries({ queued_count: 0, actor: "user",
-    intervention_kind: "user_queue", superseded_by_job_id: "z" })) {
+    intervention_kind: "user_queue", superseded_by_job_id: "z", task_name: "T", wave: "W", mod: "M" })) {
     m[key] = value;
     await put("q", m);
     await store.refreshJob("q");
     await store.refresh();
   }
-  assert.equal(count, 4);
+  assert.equal(count, 7);
 });
 
 test("full events, safe HTML, paired tools, bounded UTF-8 output and chain totals", async t => {

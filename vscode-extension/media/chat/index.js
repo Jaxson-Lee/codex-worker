@@ -213,9 +213,11 @@
     head.replaceChildren();
     const info = add(head, "div", null, "grow");
     add(info, "strong", data.title);
+    if (data.mod) add(info, "span", data.mod, "mod-badge mod-c-" + data.modColorIndex);
     add(info, "span", data.displayState?.label || data.meta.status, "pill");
     const usage = data.totalUsage;
-    add(info, "div", join([[data.workspaceName, data.coordinatorName || data.coordinatorId].filter(Boolean).join(" / "),
+    add(info, "div", join([[data.workspaceName, data.coordinatorName || data.coordinatorId,
+      data.taskName, data.wave].filter(Boolean).join(" / "),
       duration(data.totalElapsedMs), data.meta.model, data.meta.sandbox,
       usage && ((usage.input_tokens || 0) + (usage.output_tokens || 0)).toLocaleString() + " tokens"]), "muted");
     button(head, "Changes (" + (data.changes?.files?.length || 0) + ")",

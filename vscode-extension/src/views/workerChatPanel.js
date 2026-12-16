@@ -16,7 +16,7 @@ function buildChatHtml(webview, extensionUri, vscode = require("vscode")) {
 <link rel="stylesheet" href="${resource("styles.css")}">
 <title>Worker chat</title></head>
 <body>
-<header></header>
+<header aria-label="Worker thread"></header>
 <main><section id="stream">Loading conversation…</section></main>
 <footer>
 <button id="jump" hidden>↓ New activity</button>

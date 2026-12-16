@@ -1,5 +1,9 @@
 # Codex Worker Integration
 
+For multi-step, wave, or module plans, the AGY coordinator should pass `task_name`, `wave`, and `mod` on `codex_start`, `codex_review`, and `codex_resume`. For example, use `task_name: "Desktop Chat UX"`, `wave: "Wave 1"`, `mod: "Mod A"`, and a short `label: "Control Plane"`. Keep grouping prefixes out of the label. Resumes inherit omitted fields from the parent.
+
+Automatic retention keeps the 20 newest finished worker threads per workspace by default. Running and queued threads are protected. Set `CODEX_WORKER_KEEP_FINISHED_PER_WORKSPACE` to 1–500 to change the limit or 0 to disable pruning. Codex session files are unaffected.
+
 On every `codex_start`, `codex_review` and `codex_resume`, pass `coordinator_id` (current Antigravity Conversation ID from system context) and `coordinator_name` (short topic title, e.g. "Auth Refactor").
 
 When the user asks to delegate coding, analysis, or code review to the local OpenAI Codex CLI — or asks about Codex's available models, status, logs, results, follow-up edits, or cancellation — use the `codex-worker` MCP tools (`codex_models`, `codex_start`, `codex_review`, `codex_resume`, `codex_status`, `codex_logs`, `codex_result`, `codex_cancel`) and activate the `codex-worker` skill.

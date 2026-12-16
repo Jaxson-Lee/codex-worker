@@ -146,8 +146,80 @@ function createControlClient({ vscode = require("vscode"), store, extensionPath 
     return store.getJob(id)?.meta.status === "cancelled";
   }
 
+  const terminal = new Set(["completed", "failed", "cancelled", "interrupted"]);
+
+  function live(pid) {
+    if (!Number.isSafeInteger(Number(pid)) || Number(pid) <= 0) return false;
+    try { process.kill(Number(pid), 0); return true; }
+    catch (err) { return err.code !== "ESRCH"; }
+  }
+
+  async function finished(jobs) {
+    if (!jobs.length || jobs.some(j => !terminal.has(j.meta.status))) return false;
+    for (const job of jobs) {
+      const m = await verify(job);
+      if (!terminal.has(m.status) || live(m.pid) || m.queued_count > 0) return false;
+      try {
+        const queue = JSON.parse(await fs.readFile(path.join(job.dir, "queue.json"), "utf8"));
+        const items = Array.isArray(queue) ? queue : queue?.items;
+        if (!Array.isArray(items) || items.length) return false;
+      } catch (err) {
+        if (err.code !== "ENOENT") return false;
+      }
+    }
+    return true;
+  }
+
+  async function pruneTargets(threads, keep) {
+    const groups = new Map();
+    for (const thread of threads) {
+      const { jobs } = thread;
+      if (!await finished(jobs)) continue;
+      const rootMeta = (thread.rootJob || jobs[0]).meta;
+      const workspace = normalizedPath(rootMeta.original_cwd || rootMeta.cwd);
+      const created = Math.min(...jobs.map(j => Date.parse(j.meta.started_at)));
+      if (!workspace || !Number.isFinite(created)) continue;
+      if (!groups.has(workspace)) groups.set(workspace, []);
+      const id = thread.rootJobId || rootMeta.job_id;
+      const key = JSON.stringify([workspace, id, jobs.map(j => [j.meta.job_id, j.meta.started_at])]);
+      groups.get(workspace).push({ jobs, created, id, key });
+    }
+    return [...groups.values()].flatMap(group => group.sort((a, b) =>
+      b.created - a.created || b.id.localeCompare(a.id)).slice(keep));
+  }
+
+  async function pruneOldJobs(threads, keepPerWorkspace = 20) {
+    const keep = Number.isFinite(keepPerWorkspace) ? Math.max(1, Math.min(500, Math.floor(keepPerWorkspace))) : 20;
+    const base = root();
+    const targets = await pruneTargets(threads, keep);
+    if (!targets.length) {
+      await window.showInformationMessage?.("No finished threads exceed the per-workspace limit.");
+      return 0;
+    }
+    const realBase = await fs.realpath(base);
+    const folders = targets.reduce((sum, target) => sum + target.jobs.length, 0);
+    const message = "Delete " + targets.length + " finished threads (" + folders +
+      " job folders) beyond the newest " + keep + " per workspace?";
+    if (await window.showWarningMessage(message, { modal: true }, "Delete") !== "Delete") return 0;
+    const confirmed = new Set(targets.map(target => target.key));
+    let removed = 0;
+    try {
+      // A resume or queue update may have arrived while the dialog was open.
+      await store.refresh(true);
+      const current = await pruneTargets(store.getThreads?.() ?? threads, keep);
+      for (const { jobs, key } of current) {
+        if (!confirmed.has(key) || !await finished(jobs) || disposed || root() !== base) continue;
+        if (await fs.realpath(base) !== realBase) throw new Error("Jobs directory changed");
+        for (const job of jobs) {
+          await fs.rm(path.join(base, job.meta.job_id), { recursive: true, force: true });
+          removed++;
+        }
+      }
+    } finally { await store.refresh(true); }
+    return removed;
+  }
+
   async function clearCompletedJobs(jobs) {
-    const terminal = new Set(["completed", "failed", "cancelled", "interrupted"]);
     const targets = jobs.filter(j => terminal.has(j.meta.status));
     if (!targets.length || await window.showWarningMessage("Delete " + targets.length + " finished job directories?",
       { modal: true }, "Delete") !== "Delete") return 0;
@@ -163,7 +235,7 @@ function createControlClient({ vscode = require("vscode"), store, extensionPath 
     return removed;
   }
 
-  return { resolveWorkerCtlPath, resumeJob, retryJob, cancelJob, clearCompletedJobs,
+  return { resolveWorkerCtlPath, resumeJob, retryJob, cancelJob, clearCompletedJobs, pruneOldJobs,
     steerJob: (job, prompt) => intervene("steer", job, prompt),
     queueJob: (job, prompt) => intervene("queue", job, prompt),
     removeQueuedJob: (job, itemId) => intervene("queue-remove", job, undefined, itemId),

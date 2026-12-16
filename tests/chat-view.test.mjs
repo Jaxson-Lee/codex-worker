@@ -204,10 +204,15 @@ test("live DOM keeps drafts, selection, manual folds and scroll, intercepts rela
   });
   assert.equal(posted[0].type, "ready");
   const update = status => receive({ type: "state", payload: { threadKey: "S", meta: job("A").meta,
+    taskName: "<Task>", wave: "W", mod: "Mod C", modColorIndex: 2,
     active: status === "running", turns: [{ jobId: "A", status, prompt: "<script>",
       workItems: [{ kind: "CMD" }], assistantMessages: [{ raw: "hi", html: "<p>hi</p>" }] }] } });
   update("running");
   const input = nodes.textarea, article = () => nodes["#stream"].children[0];
+  const info = nodes.header.children[0];
+  assert.equal(info.children[1].className, "mod-badge mod-c-2");
+  assert.equal(info.children[1].textContent, "Mod C");
+  assert.match(info.children.at(-1).textContent, /<Task> \/ W/);
   const group = article().children[1];
   assert.equal(group.open, true);
   group.children[0].onclick();

@@ -3,7 +3,7 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const { createInterface } = require("node:readline");
-const { deriveDisplayState } = require("./jobStore");
+const { deriveDisplayState, hierarchyFields } = require("./jobStore");
 
 const text = file => fs.promises.readFile(file, "utf8").catch(() => "");
 const kinds = new Set(["THINK", "CMD", "MCP", "FILE", "SEARCH", "PLAN", "NET", "WARN", "ERROR"]);
@@ -223,6 +223,7 @@ function createTranscriptBuilder({ diffService, renderSafeMarkdown = require("..
     const entries = [...files.values()];
     return {
       threadKey: thread.threadKey || meta.session_id || rootJobId, rootJobId, latestJobId,
+      ...hierarchyFields(meta, root),
       title: root.label || meta.label || latestJobId, workspaceName: path.basename(cwd), cwd,
       coordinatorId: meta.coordinator_id || root.coordinator_id || null,
       coordinatorName: meta.coordinator_name || root.coordinator_name || null,

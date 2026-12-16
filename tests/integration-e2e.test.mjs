@@ -41,7 +41,7 @@ function mockHost(jobsDir, cwd) {
     } },
     workspace: {
       workspaceFolders: [{ uri: Uri.file(cwd) }],
-      getConfiguration: () => ({ get: (key, fallback) => ({ jobsDir })[key] ?? fallback }),
+      getConfiguration: () => ({ get: (key, fallback) => ({ jobsDir, ...host.settings })[key] ?? fallback }),
       onDidChangeConfiguration: disposable, onDidChangeWorkspaceFolders: disposable,
       registerTextDocumentContentProvider(scheme, provider) {
         assert.equal(scheme, "codex-worker-snapshot");
@@ -255,6 +255,25 @@ test("entrypoint loads on-disk jobs, filters, streams logs and disposes resource
   assert.equal(channels.filter(c => !c.closed).length, 8);
   extension.deactivate();
   assert.ok(channels.every(c => c.closed));
+});
+
+test("toolbar prune uses configured retention and respects cancellation", async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "worker-prune-"));
+  t.after(() => { extension.deactivate(); fs.rmSync(dir, { recursive: true, force: true }); });
+  for (const id of ["a", "b"]) {
+    fs.mkdirSync(path.join(dir, id));
+    fs.writeFileSync(path.join(dir, id, "meta.json"), JSON.stringify({
+      job_id: id, cwd: dir, status: "completed", started_at: "2026-01-01" }));
+  }
+  const host = mockHost(dir, dir);
+  host.settings = { keepFinishedPerWorkspace: 1 };
+  const { store, ready } = extension.activateWithVscode({ subscriptions: [] }, host.vscode);
+  await ready;
+  await host.run("pruneOldJobs");
+  assert.equal(store.getThreads().length, 2);
+  host.vscode.window.showWarningMessage = async (_, options, action) => options.modal && action;
+  await host.run("pruneOldJobs");
+  assert.deepEqual(store.getThreads().map(t => t.rootJobId), ["b"]);
 });
 
 for (const action of ["stop", "steer", "queue"]) {
