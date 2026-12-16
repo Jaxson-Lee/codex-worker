@@ -27,7 +27,7 @@ import readline from "node:readline";
 import { promisify } from "node:util";
 import {
   resolveSafeJobDir, isPidAlive, readJsonSafe, writeJsonAtomic, withJobLock,
-  cancel, steer, steerAck, queue, queuedItems,
+  cancel, steer, steerAck, queue, queuedItems, TUI_TAKEOVER, takeoverSuccessor,
 } from "./control-protocol.mjs";
 
 import { walkThreadChain, summarizeInterventions, checkResumeGuard, isUserStop } from "./thread-chain.mjs";
@@ -202,6 +202,7 @@ function resolveCodexBinary() {
 }
 
 const CODEX_BIN = resolveCodexBinary();
+export { CODEX_BIN, boundedCapture, captureBaseline, captureChanges };
 // Run Node CLI shims directly, without a shell wrapper or an extra process.
 const nodeShim = /\.[cm]?js$/i.test(CODEX_BIN);
 const executable = nodeShim ? process.execPath : CODEX_BIN;
@@ -1091,7 +1092,10 @@ function spawnCodexJob({
     if (meta.finished_at) return true;
     const stop = fs.existsSync(path.join(dir, "cancel.json")) && cancel.read(dir);
     if (stop || fs.existsSync(marker)) {
-      if (stop?.actor === "user") job.cancel("user", "user_stop");
+      if (stop?.reason === TUI_TAKEOVER) {
+        job.cancel("user", TUI_TAKEOVER);
+        job.tuiSuccessor = takeoverSuccessor(stop, meta.job_id);
+      } else if (stop?.actor === "user") job.cancel("user", "user_stop");
       else job.cancel();
     } else if (!job.cancelRequested) {
       if (!job.steering && fs.existsSync(path.join(dir, "steer.json"))) {
@@ -1270,7 +1274,8 @@ function spawnCodexJob({
     if (checkCancel()) status = "cancelled";
     const request = job.steering || steer.read(dir);
     const steering = meta.cancel_reason === "user_steer";
-    const items = queuedItems(dir);
+    const takeover = meta.cancel_reason === TUI_TAKEOVER;
+    const items = takeover ? [] : queuedItems(dir);
     let successor;
     let dispatchError;
     if (steering || (status === "completed" && items.length)) {
@@ -1292,6 +1297,10 @@ function spawnCodexJob({
           steering ? "User steered task" : "Dispatched queued message", undefined,
           { job_id: successor.meta.job_id });
       }
+    } else if (takeover) {
+      meta.superseded_by_job_id = job.tuiSuccessor;
+      appendTimeline(job, "USER_TUI_TAKEOVER", "User took over in Codex TUI", undefined,
+        { job_id: job.tuiSuccessor });
     } else if (meta.cancel_reason === "user_stop") {
       appendTimeline(job, "USER_STOP", "Stopped by user");
     } else if (status === "failed" && outcome.stallReason) {
