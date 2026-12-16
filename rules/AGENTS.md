@@ -10,4 +10,7 @@ Do not ask the user to manually run terminal commands to inspect `~/.codex/sessi
 
 - After `codex_start`, `codex_review` or `codex_resume`, launch the returned `wait_command` with AGY background `run_command` (`WaitMsBeforeAsync: 500`). End your turn and wait for wakeup. On timeout, rearm the watcher for unfinished jobs.
 - Never tight-loop poll `codex_result` or `codex_status`. During `reconnecting`, `degraded_https` or `recovering`, keep waiting and never start a duplicate blank worker.
-- For manual recovery with a `session_id`, use `codex_cancel(job_id)` if still active, then `codex_resume(job_id=..., prompt="Continue unfinished work")` after termination.
+- On `user_stopped_do_not_auto_restart`, never retry, resume or restart automatically. Report that the user stopped the job and ask what to do next.
+- On `user_intervened: true`, read `codex_result(latest_job_id)` (use the waiter's tail `job_id`). Treat user instructions in `interventions` and `thread_interventions` as authoritative overrides of the original brief.
+- If `codex_resume` blocks a running turn, use its `wait_command` and let the user finish. For a stale job, review the latest result and resume `latest_job_id`. Only set `acknowledge_user_interventions: true` after incorporating the updates.
+- For manual recovery of a coordinator job with a `session_id`, check for user intervention first. If still active and under coordinator control, use `codex_cancel(job_id)`, then `codex_resume(job_id=..., prompt="Continue unfinished work")` after termination.

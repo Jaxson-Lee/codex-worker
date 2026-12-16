@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.6.0
+
+- Group thread cards in collapsible workspace panes and reuse one chat panel across follow-ups.
+- Show Markdown replies, command steps, file changes and diagnostics as job artifacts update.
+- Send Steer, Queue and Stop from chat. The coordinator follows new turns and checks for user instructions before resuming.
+
 ## 1.5.0
 
 - Add a reusable, side-by-side **Worker Detail Webview** with Overview, structured Activity cards, Changes scope switcher, Markdown Result + Follow-up/Resume/Retry controls, and Diagnostics (`stderr` / raw events).

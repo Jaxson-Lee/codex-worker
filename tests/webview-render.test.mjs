@@ -5,6 +5,8 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { renderSafeMarkdown, escapeHtml } from "../vscode-extension/src/views/markdownSafe.js";
+import { buildChatHtml } from "../vscode-extension/src/views/workerChatPanel.js";
+import { buildSidebarHtml } from "../vscode-extension/src/views/workersSidebarView.js";
 import { buildWebviewHtml, buildJobPayload, pairTimelineEvents, createWorkerDetailManager }
   from "../vscode-extension/src/views/workerDetailPanel.js";
 
@@ -36,6 +38,19 @@ test("Markdown supports block and inline formatting", () => {
 
 const Uri = { joinPath: path.posix.join };
 const webview = { cspSource: "vscode-webview://local", asWebviewUri: s => "local:" + s };
+for (const [view, render] of [["chat", buildChatHtml], ["sidebar", buildSidebarHtml]]) {
+  test(view + " limits scripts to a fresh nonce and packaged resources", () => {
+    const build = () => render(webview, "/ext", { Uri });
+    const html = build();
+    const nonce = /script-src 'nonce-([^']+)'/.exec(html)[1];
+    assert.equal(Buffer.from(nonce, "base64").length, 16);
+    assert.ok(!build().includes(nonce));
+    assert.match(html, /default-src 'none'.*base-uri 'none'; form-action 'none'/);
+    assert.deepEqual(html.match(/<script[^>]*>/g),
+      [`<script nonce="${nonce}" src="local:/ext/media/${view}/index.js">`]);
+  });
+}
+
 test("CSP binds a fresh nonce to the only external script", () => {
   const build = () => buildWebviewHtml(webview, "/ext", { Uri });
   const html = build();

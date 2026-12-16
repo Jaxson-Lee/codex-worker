@@ -187,6 +187,8 @@ test("resume returns before completion and preserves parent context", async () =
   for (const key of ["coordinator_id","coordinator_name","coordinator_started_at","session_id","model","reasoning_effort","sandbox","cwd"])
     assert.equal(meta[key],f.meta[key]);
   assert.equal(meta.parent_job_id,"parent");
+  assert.equal(meta.root_job_id, "parent");
+  assert.deepEqual(json(path.join(f.jobs, "parent"), "meta.json").continued_by_job_ids, [job.job_id]);
   assert.equal(read(job.log_dir,"last-message.md"),"pause");
   assert.equal(lines(job.log_dir,"last-message.md.calls")[0].args[1],"resume");
   assert.ok(lines(job.log_dir,"timeline.jsonl").some(e => e.kind === "TURN_DONE"));

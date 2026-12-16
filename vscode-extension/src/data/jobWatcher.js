@@ -4,8 +4,10 @@ const fs = require("node:fs");
 const { resolveJobsDir } = require("./jobStore");
 
 function createJobWatcher({ store, jobsDir = store.getJobsDir, pollIntervalMs = 1500, debounceMs = 150,
-  onTimelineChange, watch = fs.watch, onError = console.error }) {
+  onTimelineChange, onJobArtifactChange, watch = fs.watch, onError = console.error }) {
+  const artifacts = ["meta.json", "timeline.jsonl", "events.jsonl", "queue.json"];
   const handles = new Map(), timers = new Map();
+  const changes = new Map();
   let reconcile, interval, stopped = false, root;
 
   function debounce(key, run) {
@@ -26,8 +28,11 @@ function createJobWatcher({ store, jobsDir = store.getJobsDir, pollIntervalMs = 
       const active = store.getAllJobs().filter(j => j.meta.status === "running");
       try {
         await store.refresh();
-        if (!stopped && onTimelineChange) {
-          for (const job of active) await onTimelineChange(job.meta.job_id);
+        if (!stopped) {
+          for (const job of active) {
+            await onTimelineChange?.(job.meta.job_id);
+            await onJobArtifactChange?.(job.meta.job_id, "meta.json");
+          }
         }
       } catch (error) { onError(error); }
       finally { sync(); }
@@ -44,6 +49,7 @@ function createJobWatcher({ store, jobsDir = store.getJobsDir, pollIntervalMs = 
     const dir = resolveJobsDir(typeof jobsDir === "function" ? jobsDir() : jobsDir);
     if (root !== dir || store.getDiagnostics().state === "missing_dir") {
       for (const key of handles.keys()) remove(key);
+      changes.clear();
       root = dir;
     }
     const desired = new Map([[null, root]]);
@@ -58,8 +64,17 @@ function createJobWatcher({ store, jobsDir = store.getJobsDir, pollIntervalMs = 
           if (stopped) return;
           if (!id) return debounce(null, () => store.refresh());
           const name = filename?.toString();
-          if (name && name !== "meta.json" && name !== "timeline.jsonl") return;
-          debounce(id, () => store.refreshJob(id));
+          if (name && !artifacts.includes(name)) return;
+          if (!changes.has(id)) changes.set(id, new Set());
+          for (const file of name ? [name] : artifacts) changes.get(id).add(file);
+          debounce(id, async () => {
+            const files = changes.get(id);
+            if (!files) return;
+            changes.delete(id);
+            await store.refreshJob(id);
+            if (!stopped && onJobArtifactChange && dir === root)
+              await Promise.all([...files].map(file => onJobArtifactChange(id, file)));
+          });
           if ((!name || name === "timeline.jsonl") && onTimelineChange)
             debounce("timeline:" + id, () => onTimelineChange(id));
         });
@@ -82,6 +97,7 @@ function createJobWatcher({ store, jobsDir = store.getJobsDir, pollIntervalMs = 
     dispose() {
       stopped = true;
       subscription.dispose();
+      changes.clear();
       clearTimeout(reconcile);
       for (const timer of timers.values()) clearTimeout(timer);
       for (const id of handles.keys()) remove(id);

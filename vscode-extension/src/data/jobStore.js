@@ -33,6 +33,8 @@ function computeIdleSeconds(m, now = Date.now()) {
 }
 
 const STATUS_META = {
+  steering: ["sync~spin", "charts.blue", "Steering…"],
+  user_stopped: ["circle-slash", "charts.yellow", "Stopped by you"],
   cancelling: ["loading~spin", "descriptionForeground", "Cancelling..."],
   recovering: ["sync~spin", "charts.orange", "Recovering"],
   stalled: ["warning", "charts.orange", "Stalled"],
@@ -47,8 +49,10 @@ const STATUS_META = {
 
 function deriveDisplayState(m, isCancelling = false) {
   let state = m.status;
-  if (state === "running") {
+  if (m.cancelled_by === "user" && m.cancel_reason === "user_stop") state = "user_stopped";
+  else if (state === "running") {
     if (isCancelling) state = "cancelling";
+    else if (m.phase === "steering") state = "steering";
     else if (m.phase === "recovering" || m.health === "recovering") state = "recovering";
     else if (["stalled", "reconnecting", "degraded_https"].includes(m.health)) state = m.health;
   }
@@ -60,6 +64,56 @@ function deriveDisplayState(m, isCancelling = false) {
   return { state, icon, color, label };
 }
 
+// A session can arrive after the first scan, or only on a descendant.
+// Join both kinds of links before choosing the public key.
+function indexThreads(jobs) {
+  const links = new Map(), byKey = new Map(), byJob = new Map();
+  function find(key) {
+    let root = key;
+    while (links.has(root)) root = links.get(root);
+    if (key !== root) links.set(key, root);
+    return root;
+  }
+  for (const { meta: m } of jobs.values()) {
+    for (const link of [m.parent_job_id, m.root_job_id, m.session_id && "session:" + m.session_id]) {
+      if (!link) continue;
+      const a = find(m.job_id), b = find(link);
+      if (a !== b) links.set(a, b);
+    }
+  }
+  const groups = new Map();
+  for (const job of jobs.values()) {
+    const key = find(job.meta.job_id);
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(job);
+  }
+  for (const group of groups.values()) {
+    // Input is newest first. Visit parents before children even on timestamp ties.
+    const ordered = [], seen = new Set();
+    for (let job of group.reverse()) {
+      const branch = [];
+      while (job && !seen.has(job)) {
+        seen.add(job);
+        branch.push(job);
+        job = jobs.get(job.meta.parent_job_id);
+      }
+      ordered.push(...branch.reverse());
+    }
+    const latestJob = ordered.at(-1), tail = latestJob.meta;
+    const rootJobId = tail.root_job_id || ordered[0].meta.root_job_id ||
+      ordered[0].meta.parent_job_id || ordered[0].meta.job_id;
+    const rootJob = jobs.get(rootJobId) || ordered[0];
+    const threadKey = tail.session_id || ordered.find(j => j.meta.session_id)?.meta.session_id || rootJobId;
+    const thread = { threadKey, rootJobId, latestJobId: tail.job_id, jobs: ordered, rootJob, latestJob,
+      turnCount: ordered.length, queuedCount: tail.queued_count || 0,
+      userIntervened: ordered.some(({ meta: m }) => m.actor === "user" || m.cancelled_by === "user" ||
+        !!m.intervention_kind || m.queued_count > 0) };
+    byKey.set(threadKey, thread);
+    for (const job of ordered) byJob.set(job.meta.job_id, thread);
+  }
+  return { byKey, byJob };
+}
+
 function createJobStore({ vscode = require("vscode"), jobsDir, config, concurrency = 8 } = {}) {
   const get = (key, fallback) => (config || vscode.workspace.getConfiguration("codexWorker")).get(key, fallback);
   const events = new EventEmitter();
@@ -68,6 +122,7 @@ function createJobStore({ vscode = require("vscode"), jobsDir, config, concurren
   const cancelling = new Set(), unseen = new Set(), knownIds = new Set();
   let root, seenInitialScan = false, disposed = false, fingerprint;
   let jobs = new Map(), cache = new Map(), unreadable = new Set();
+  let threads;
   let scoped = [], visible = [], counts = {}, filter = "all";
   let diagnostics = { state: "ok", errorMessage: "", unreadableCount: 0, totalJobsCount: 0 };
   const subscribe = name => listener => {
@@ -79,6 +134,7 @@ function createJobStore({ vscode = require("vscode"), jobsDir, config, concurren
 
   function publish() {
     if (disposed) return;
+    threads = undefined;
     const only = get("onlyCurrentWorkspace", false);
     const current = m => isCurrentWorkspace(m.original_cwd || m.cwd, vscode.workspace.workspaceFolders || []);
     scoped = [...jobs.values()].filter(({ meta }) => !only || current(meta));
@@ -97,7 +153,8 @@ function createJobStore({ vscode = require("vscode"), jobsDir, config, concurren
       .filter(({ meta }) => filter === "all" || (filter === "attention" ? attention(meta) : meta.status === filter));
     const hash = createHash("sha256");
     hash.update(JSON.stringify([counts, diagnostics, filter, only, get("groupBy"), [...cancelling], [...unseen],
-      [...jobs.values()].filter(j => j.meta.status === "running").map(j => j.meta.job_id),
+      [...jobs.values()].map(({ meta: m }) => [m.job_id, m.status, m.phase, m.session_id, m.root_job_id,
+        m.parent_job_id, m.queued_count, m.superseded_by_job_id, m.actor, m.intervention_kind, m.cancelled_by, m.cancel_reason]),
       running.map(({ meta }) => [meta.job_id, meta.current_activity, meta.health])]));
     for (const job of visible) {
       // Terminal job objects are reused until their stat signature changes.
@@ -120,6 +177,12 @@ function createJobStore({ vscode = require("vscode"), jobsDir, config, concurren
       const meta = JSON.parse(await fs.readFile(file, "utf8"));
       if (!meta?.job_id || !["running", "completed", "failed", "cancelled", "interrupted"].includes(meta.status))
         throw new Error("Invalid job metadata");
+      if (meta.queued_count == null) {
+        try {
+          const queue = JSON.parse(await fs.readFile(path.join(dir, "queue.json"), "utf8"));
+          meta.queued_count = Array.isArray(queue?.items) ? queue.items.length : 0;
+        } catch { meta.queued_count = 0; }
+      }
       const exists = async name => fs.stat(path.join(dir, name)).then(s => s.isFile(), () => false);
       const [hasResult, hasStderr] = await Promise.all([exists("last-message.md"), exists("stderr.log")]);
       const job = { dir, meta, hasResult, hasStderr };
@@ -235,7 +298,11 @@ function createJobStore({ vscode = require("vscode"), jobsDir, config, concurren
   }
 
   publish();
+  const index = () => threads ||= indexThreads(jobs);
   return {
+    getThreads: () => [...index().byKey.values()],
+    getThreadByJobId: id => index().byJob.get(id),
+    getThreadByKey: key => index().byKey.get(key),
     refresh: (force = false) => enqueue(force), refreshJob: id => enqueue(true, id),
     getAllJobs: () => [...jobs.values()], getScopedJobs: () => scoped, getVisibleJobs: () => visible,
     getJob: id => jobs.get(id), getCounts: () => counts, getDiagnostics: () => diagnostics,

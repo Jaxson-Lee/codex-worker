@@ -2,24 +2,28 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { isUserStop, MAX_CHAIN_HOPS, summarizeInterventions, validJobId } from "./thread-chain.mjs";
 
 const options = {
   mode: "all", timeout: 1800, "poll-ms": 1000,
   "jobs-dir": process.env.CODEX_WORKER_JOBS_DIR || path.join(os.homedir(), ".gemini", "codex-worker-jobs"),
 };
 const ids = new Set();
+let followChain = true;
 function usage() {
-  console.error("Usage: node wait-job.mjs <job_id...> [--mode all|any] [--timeout seconds] [--jobs-dir path] [--poll-ms ms]");
+  console.error("Usage: node wait-job.mjs <job_id...> [--mode all|any] [--timeout seconds] [--jobs-dir path] [--poll-ms ms] [--follow-chain|--no-follow-chain]");
   process.exit(2);
 }
 const args = process.argv.slice(2);
 for (let i = 0; i < args.length; i++) {
   const arg = args[i];
-  if (arg.startsWith("--")) {
+  if (arg === "--follow-chain" || arg === "--no-follow-chain") {
+    followChain = arg === "--follow-chain";
+  } else if (arg.startsWith("--")) {
     const key = arg.slice(2);
     if (!Object.hasOwn(options, key) || !args[++i]) usage();
     options[key] = args[i];
-  } else if (/^[\w-]+$/.test(arg)) ids.add(arg);
+  } else if (validJobId(arg)) ids.add(arg);
   else usage();
 }
 const { mode } = options;
@@ -31,18 +35,53 @@ if (!ids.size || !["any", "all"].includes(mode) ||
 
 const start = Date.now();
 const terminal = new Set(["completed", "failed", "cancelled", "interrupted"]);
-const records = [...ids].map(id => ({ id, dir: path.join(options["jobs-dir"], id) }));
+const records = [...ids].map(id => ({ id, requested: id, visited: new Set([id]), history: [] }));
 function alive(pid) {
   if (!Number.isSafeInteger(pid) || pid < 1) return false;
   try { process.kill(pid, 0); return true; }
   catch (err) { return err.code === "EPERM"; }
 }
 
-function read(record, now) {
+function watch(record, dir) {
+  if (record.watcher) return;
   try {
-    record.meta = JSON.parse(fs.readFileSync(path.join(record.dir, "meta.json"), "utf8"));
-  } catch { /* Keep the last snapshot during file replacement. */ }
-  const m = record.meta || {};
+    const watcher = fs.watch(dir, (_, name) => {
+      if (!name || name === "meta.json") check();
+    });
+    record.watcher = watcher;
+    watcher.on("error", () => {
+      watcher.close();
+      if (record.watcher === watcher) record.watcher = null;
+    });
+  } catch { /* Poll until the directory exists or watching becomes available. */ }
+}
+
+function read(record, now) {
+  let m, chainError;
+  while (true) {
+    const dir = path.join(options["jobs-dir"], record.id);
+    watch(record, dir);
+    try {
+      record.meta = JSON.parse(fs.readFileSync(path.join(dir, "meta.json"), "utf8"));
+    } catch (err) {
+      if (!record.meta && ["EACCES", "EPERM"].includes(err.code)) {
+        console.error(`Cannot read job metadata in ${dir} (${err.code}). Check --jobs-dir and permissions.`);
+        process.exit(3);
+      }
+      // Keep the last snapshot during file replacement.
+    }
+    m = { ...record.meta, job_id: record.id };
+    const next = m.superseded_by_job_id;
+    if (!followChain || !next || isUserStop(m)) break;
+    if (!validJobId(next)) chainError = "Invalid successor job_id";
+    else if (record.visited.has(next)) chainError = "Thread cycle detected";
+    else if (record.history.length >= MAX_CHAIN_HOPS) chainError = "Thread hop limit exceeded";
+    if (chainError) break;
+    record.watcher?.close();
+    record.history.push(m);
+    record.visited.add(next);
+    Object.assign(record, { id: next, watcher: null, meta: null, pid: null, deadSince: null });
+  }
   const orphaned = m.status === "running" && (
     m.phase === "recovering"
       ? Boolean(m.supervisor_pid) && !alive(m.supervisor_pid)
@@ -54,15 +93,25 @@ function read(record, now) {
     record.deadSince ??= now;
   } else record.deadSince = null;
   const orphan = record.deadSince != null && now - record.deadSince >= 5000;
+  const interrupted = Boolean(orphan || chainError);
+  const stopped = isUserStop(m);
+  const status = stopped ? "cancelled" : interrupted ? "interrupted" : m.status ?? "unknown";
+  const interventions = summarizeInterventions([...record.history, { ...m, status }]);
+  const root = m.root_job_id || record.history[0]?.root_job_id;
   const end = Date.parse(m.finished_at) || now;
   const seconds = iso => Math.max(0, Math.floor((end - (Date.parse(iso) || start)) / 1000));
   return {
-    job_id: record.id, label: m.label ?? null, status: orphan ? "interrupted" : m.status ?? "unknown",
-    phase: orphan ? "interrupted" : m.phase ?? m.status ?? null,
-    health: orphan ? "fatal" : m.health ?? null,
+    requested_job_id: record.requested, root_job_id: validJobId(root) ? root : record.requested,
+    job_id: record.id, label: m.label ?? null, status,
+    phase: interrupted || stopped ? status : m.phase ?? m.status ?? null,
+    health: interrupted ? "fatal" : m.health ?? null,
+    user_intervened: interventions.length > 0, interventions, chain_length: record.visited.size,
+    cancelled_by: m.cancelled_by ?? null, cancel_reason: m.cancel_reason ?? null,
+    recommended_action: stopped ? "user_stopped_do_not_auto_restart" :
+      status !== "completed" ? "inspect_logs" : interventions.length ? "read_latest_result" : "done",
     elapsed: seconds(m.started_at) + "s", idle_seconds: seconds(m.last_output_at || m.started_at),
     exit_code: m.exit_code ?? null, recovery_attempts: m.recovery?.attempts ?? 0,
-    error: orphan ? "Worker process disappeared" : m.error?.slice(0, 300) ?? null,
+    error: chainError ?? (orphan ? "Worker process disappeared" : m.error?.slice(0, 300) ?? null),
     last_message_preview: m.last_message_preview?.slice(0, 300) ?? null,
   };
 }
@@ -83,12 +132,4 @@ function check(expired = false) {
 
 const poll = setInterval(check, pollMs);
 const deadline = setTimeout(() => check(true), timeoutMs);
-for (const record of records) {
-  try {
-    record.watcher = fs.watch(record.dir, (_, name) => {
-      if (!name || name === "meta.json") check();
-    });
-    record.watcher.on("error", () => record.watcher.close());
-  } catch { /* Directory missing or watch unsupported. Polling remains active. */ }
-}
 check(timeoutMs === 0);

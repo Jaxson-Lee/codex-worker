@@ -2,7 +2,7 @@
   "name": "codex-worker-monitor",
   "displayName": "Codex Worker Monitor",
   "publisher": "jaxsonlee1212",
-  "version": "1.5.0",
+  "version": "1.6.0",
   "description": "Real-time sidebar, status bar, live logs, diff view, and cancellation monitor for codex-worker (Antigravity + OpenAI Codex CLI).",
   "license": "MIT",
   "icon": "media/icon.png",
@@ -31,7 +31,8 @@
   },
   "main": "./extension.js",
   "activationEvents": [
-    "onStartupFinished"
+    "onStartupFinished",
+    "onView:codexWorker.workersView"
   ],
   "contributes": {
     "viewsContainers": {
@@ -46,8 +47,9 @@
     "views": {
       "codexWorker": [
         {
-          "id": "codexWorker.jobsView",
-          "name": "Workers"
+          "id": "codexWorker.workersView",
+          "name": "Workers",
+          "type": "webview"
         }
       ]
     },
@@ -293,155 +295,53 @@
       "view/title": [
         {
           "command": "codexWorker.switchTask",
-          "when": "view == codexWorker.jobsView && codexWorker.hasJobs",
+          "when": "view == codexWorker.workersView && codexWorker.hasJobs",
           "group": "navigation@0"
         },
         {
           "command": "codexWorker.filterStatus",
-          "when": "view == codexWorker.jobsView",
+          "when": "view == codexWorker.workersView",
           "group": "navigation@1"
         },
         {
           "command": "codexWorker.refresh",
-          "when": "view == codexWorker.jobsView",
+          "when": "view == codexWorker.workersView",
           "group": "navigation@2"
         },
         {
           "command": "codexWorker.clearStatusFilter",
-          "when": "view == codexWorker.jobsView && codexWorker.statusFilterActive",
+          "when": "view == codexWorker.workersView && codexWorker.statusFilterActive",
           "group": "actions@3"
         },
         {
           "command": "codexWorker.toggleGroupBy",
-          "when": "view == codexWorker.jobsView",
+          "when": "view == codexWorker.workersView",
           "group": "actions@4"
         },
         {
           "command": "codexWorker.toggleWorkspaceFilter",
-          "when": "view == codexWorker.jobsView",
+          "when": "view == codexWorker.workersView",
           "group": "actions@5"
         },
         {
           "command": "codexWorker.showAllWorkspaces",
-          "when": "view == codexWorker.jobsView && codexWorker.onlyCurrentWorkspace",
+          "when": "view == codexWorker.workersView && codexWorker.onlyCurrentWorkspace",
           "group": "actions@6"
         },
         {
           "command": "codexWorker.openJobsDir",
-          "when": "view == codexWorker.jobsView",
+          "when": "view == codexWorker.workersView",
           "group": "actions@7"
         },
         {
           "command": "codexWorker.openSettings",
-          "when": "view == codexWorker.jobsView",
+          "when": "view == codexWorker.workersView",
           "group": "actions@8"
         },
         {
           "command": "codexWorker.clearCompleted",
-          "when": "view == codexWorker.jobsView && codexWorker.hasJobs",
+          "when": "view == codexWorker.workersView && codexWorker.hasJobs",
           "group": "actions@9"
-        }
-      ],
-      "view/item/context": [
-        {
-          "command": "codexWorker.openDetails",
-          "when": "view == codexWorker.jobsView && viewItem =~ /^codexJob(Running|Failed|Done)/",
-          "group": "navigation@0"
-        },
-        {
-          "command": "codexWorker.openLogs",
-          "when": "view == codexWorker.jobsView && viewItem =~ /^codexJob(Running|Failed|Done)/",
-          "group": "navigation@1"
-        },
-        {
-          "command": "codexWorker.openOutputChannel",
-          "when": "view == codexWorker.jobsView && viewItem =~ /^codexJob(Running|Failed|Done)/",
-          "group": "navigation@2"
-        },
-        {
-          "command": "codexWorker.openStderr",
-          "when": "view == codexWorker.jobsView && viewItem =~ /^codexJob.*Stderr/",
-          "group": "navigation@3"
-        },
-        {
-          "command": "codexWorker.openRawEvents",
-          "when": "view == codexWorker.jobsView && viewItem =~ /^codexJob(Running|Failed|Done)/",
-          "group": "navigation@4"
-        },
-        {
-          "command": "codexWorker.openResult",
-          "when": "view == codexWorker.jobsView && viewItem =~ /^codexJob.*Result/",
-          "group": "navigation@5"
-        },
-        {
-          "command": "codexWorker.openJobDirectory",
-          "when": "view == codexWorker.jobsView && viewItem =~ /^codexJob(Running|Failed|Done)/",
-          "group": "navigation@6"
-        },
-        {
-          "command": "codexWorker.resumeJob",
-          "when": "view == codexWorker.jobsView && viewItem =~ /^codexJob(Failed|Done)Resumable/",
-          "group": "navigation@6"
-        },
-        {
-          "command": "codexWorker.retryJob",
-          "when": "view == codexWorker.jobsView && viewItem =~ /^codexJob(Failed|Done)/",
-          "group": "navigation@7"
-        },
-        {
-          "command": "codexWorker.cancelJob",
-          "when": "view == codexWorker.jobsView && viewItem =~ /^codexJobRunning/",
-          "group": "navigation@8"
-        },
-        {
-          "command": "codexWorker.copyJobId",
-          "when": "view == codexWorker.jobsView && viewItem =~ /^codexJob(Running|Failed|Done)/",
-          "group": "copy@9"
-        },
-        {
-          "command": "codexWorker.copySessionId",
-          "when": "view == codexWorker.jobsView && viewItem =~ /^codexJob(Running|Failed|Done)Resumable/",
-          "group": "copy@10"
-        },
-        {
-          "command": "codexWorker.copyCoordinatorId",
-          "when": "view == codexWorker.jobsView && viewItem =~ /^codexJob(Running|Failed|Done)/",
-          "group": "copy@11"
-        },
-        {
-          "command": "codexWorker.openFile",
-          "when": "view == codexWorker.jobsView && viewItem == codexFile",
-          "group": "navigation@12"
-        },
-        {
-          "command": "codexWorker.openDiff",
-          "when": "view == codexWorker.jobsView && viewItem == codexFile",
-          "group": "navigation@13"
-        },
-        {
-          "command": "codexWorker.openCurrentGitDiff",
-          "when": "view == codexWorker.jobsView && viewItem == codexFile",
-          "group": "navigation@14"
-        },
-        {
-          "command": "codexWorker.openLogs",
-          "when": "view == codexWorker.jobsView && viewItem =~ /^codexJob(Running|Failed|Done)/",
-          "group": "inline@0"
-        },
-        {
-          "command": "codexWorker.resumeJob",
-          "when": "view == codexWorker.jobsView && viewItem =~ /^codexJob(Failed|Done)Resumable/",
-          "group": "inline@1"
-        },
-        {
-          "command": "codexWorker.cancelJob",
-          "when": "view == codexWorker.jobsView && viewItem =~ /^codexJobRunning/",
-          "group": "inline@2"
-        },
-        {
-          "command": "codexWorker.openDiff",
-          "when": "view == codexWorker.jobsView && viewItem == codexFile",
-          "group": "inline@3"
         }
       ],
       "commandPalette": [
@@ -510,28 +410,6 @@
           "when": "false"
         }
       ]
-    },
-    "viewsWelcome": [
-      {
-        "view": "codexWorker.jobsView",
-        "when": "!codexWorker.hasJobs && !codexWorker.dirMissing && !codexWorker.dirError",
-        "content": "No jobs yet.\n[Refresh](command:codexWorker.refresh)\n[Open Jobs Directory](command:codexWorker.openJobsDir)"
-      },
-      {
-        "view": "codexWorker.jobsView",
-        "when": "codexWorker.filteredEmpty",
-        "content": "No jobs match the current filters.\n[Show All Workspaces](command:codexWorker.showAllWorkspaces)\n[Clear Status Filter](command:codexWorker.clearStatusFilter)"
-      },
-      {
-        "view": "codexWorker.jobsView",
-        "when": "codexWorker.dirMissing",
-        "content": "Jobs directory not found.\n[Open Settings](command:codexWorker.openSettings)\n[Open Jobs Directory](command:codexWorker.openJobsDir)"
-      },
-      {
-        "view": "codexWorker.jobsView",
-        "when": "codexWorker.dirError",
-        "content": "Cannot read the jobs directory.\n[Refresh](command:codexWorker.refresh)\n[Open Settings](command:codexWorker.openSettings)"
-      }
-    ]
+    }
   }
 }

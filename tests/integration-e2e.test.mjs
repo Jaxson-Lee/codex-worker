@@ -50,9 +50,13 @@ function mockHost(jobsDir, cwd) {
       },
     },
     window: {
-      createTreeView(id, options) {
-        assert.equal(id, "codexWorker.jobsView");
-        host.tree = options.treeDataProvider;
+      showWarningMessage: async () => "Cancel Job",
+      registerWebviewViewProvider(id, provider, options) {
+        assert.equal(id, "codexWorker.workersView");
+        assert.equal(options.webviewOptions.retainContextWhenHidden, true);
+        host.sidebar = this.createWebviewPanel();
+        panels.pop();
+        provider.resolveWebviewView(host.sidebar);
         return disposable();
       },
       createStatusBarItem: () => status,
@@ -152,27 +156,24 @@ emit({type:"turn.completed"});
   const manifest = JSON.parse(fs.readFileSync(path.join(root, "vscode-extension/package.json")));
   assert.deepEqual(new Set(manifest.contributes.commands.map(c => c.command)), new Set(host.handlers.keys()));
   assert.equal(host.contexts.get("codexWorker.hasVisibleJobs"), true);
-  const [workspace] = host.tree.getChildren();
-  const [session] = host.tree.getChildren(workspace);
-  const [job] = host.tree.getChildren(session);
-  assert.equal(job.meta.job_id, parent.job_id);
-  const sections = await host.tree.getChildren(job);
-  assert.deepEqual(sections.slice(0, 3).map(s => s.label.split(" ")[0]), ["Overview", "Activity", "Changes"]);
+  assert.equal(manifest.contributes.views.codexWorker[0].type, "webview");
+  const job = store.getJob(parent.job_id);
+  await host.sidebar.receive({ type: "ready" });
+  const card = host.sidebar.state.payload.workspaces[0].sessions[0].threads[0];
+  assert.equal(card.latestJobId, parent.job_id);
   assert.match(host.status.text, /1 done/);
   assert.equal(host.status.backgroundColor, undefined);
-  await host.run("openDetails", job, "activity");
+  await host.sidebar.receive({ type: "openThread", jobId: parent.job_id, threadKey: card.threadKey });
   await host.panels[0].receive({ type: "ready" });
-  const { payload, tab } = host.panels[0].state;
-  assert.equal(tab, "activity");
-  for (const kind of ["NET_RETRY", "NET_FALLBACK", "FILE", "MESSAGE"]) assert.ok(payload.events.some(e => e.kind === kind), kind);
-  const cmd = payload.events.find(e => e.kind === "CMD");
-  assert.equal(cmd.start.kind, "CMD_START");
-  assert.equal(cmd.done.kind, "CMD_DONE");
-  assert.equal(cmd.exit_code, 0);
-  assert.deepEqual([payload.plan.completed, payload.plan.total], [1, 2]);
-  assert.match(payload.resultHtml, /<h1>Finished<\/h1>/);
+  const { payload } = host.panels[0].state;
+  const [turn] = payload.turns;
+  assert.equal(turn.workSummary.commands, 1);
+  assert.equal(turn.workItems.find(e => e.kind === "CMD").exitCode, 0);
+  assert.equal(turn.workItems.find(e => e.kind === "PLAN").plan.length, 2);
+  assert.equal(turn.workSummary.files, 1);
+  assert.match(turn.assistantMessages[0].html, /<h1>Finished<\/h1>/);
   assert.equal(payload.changes.attribution, "snapshot");
-  await host.run("openDiff", sections[2].children[0]);
+  await host.run("openDiff", { job, filePath: payload.changes.files[0].path });
   for (const [index, side] of ["before", "after"].entries()) {
     const uri = host.diff[index];
     assert.equal(uri.scheme, "codex-worker-snapshot");
@@ -180,11 +181,11 @@ emit({type:"turn.completed"});
     assert.equal(await host.provider.provideTextDocumentContent(uri), side);
   }
   const child = await host.run("resumeJob", job);
-  assert.equal(host.panels.length, 2);
+  assert.equal(host.panels.length, 1);
   await wait(child.job_id);
   await host.run("refresh");
-  await host.panels[1].receive({ type: "ready" });
-  assert.equal(host.panels[1].state.payload.id, child.job_id);
+  await host.panels[0].receive({ type: "ready" });
+  assert.equal(host.panels[0].state.payload.latestJobId, child.job_id);
   assert.equal(store.getJob(child.job_id).meta.parent_job_id, parent.job_id);
   assert.equal(store.getResumeChain(child.job_id).ancestors[0].meta.job_id, parent.job_id);
   assert.equal(store.getResumeChain(parent.job_id).children[0].meta.job_id, child.job_id);
@@ -228,16 +229,12 @@ test("entrypoint loads on-disk jobs, filters, streams logs and disposes resource
   const manifest = JSON.parse(fs.readFileSync(path.join(root, "vscode-extension/package.json")));
   assert.deepEqual(new Set(manifest.contributes.commands.map(c => c.command)), new Set(host.handlers.keys()));
   const job = store.getJob("job0");
-  const [workspace] = host.tree.getChildren();
-  const [session] = host.tree.getChildren(workspace);
-  const item = host.tree.getChildren(session).find(node => node.meta.job_id === "job0");
-  const sections = await host.tree.getChildren(item);
-  await host.run("openDiff", sections[2].children[0]);
+  await host.run("openDiff", { job, filePath: "edit.txt" });
   assert.deepEqual(await Promise.all(host.diff.slice(0, 2).map(uri =>
     host.provider.provideTextDocumentContent(uri))), ["before", "after"]);
   await host.run("openDetails", job);
   await host.panels[0].receive({ type: "ready" });
-  assert.equal(host.panels[0].state.payload.resumeChain.length, 9);
+  assert.equal(host.panels[0].state.payload.turns.length, 9);
   await host.run("filterStatus");
   assert.equal(host.contexts.get("codexWorker.filteredEmpty"), true);
   await host.run("clearStatusFilter");
@@ -248,7 +245,7 @@ test("entrypoint loads on-disk jobs, filters, streams logs and disposes resource
   assert.match(messages[1], /stderr.log/);
   await host.run("openLogs", job);
   await new Promise(resolve => setTimeout(resolve, 200));
-  assert.equal(host.panels[0].state.tab, "activity");
+  assert.equal(host.panels[0].state.drawer, "diagnostics");
   for (let i = 0; i < 8; i++) await host.run("openOutputChannel", store.getJob("job" + i));
   await host.run("openOutputChannel", job);
   await host.run("openOutputChannel", store.getJob("job8"));
@@ -259,3 +256,102 @@ test("entrypoint loads on-disk jobs, filters, streams logs and disposes resource
   extension.deactivate();
   assert.ok(channels.every(c => c.closed));
 });
+
+for (const action of ["stop", "steer", "queue"]) {
+  test("MCP start → wait → VS Code user_" + action + " → coordinator", { timeout: 40000 }, async t => {
+    const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "worker intervention "));
+    const jobs = path.join(cwd, "jobs"), mock = path.join(cwd, "mock.mjs");
+    fs.mkdirSync(jobs);
+    fs.writeFileSync(mock, `
+      import fs from "node:fs";
+      let prompt = "";
+      for await (const part of process.stdin) prompt += part;
+      console.log(JSON.stringify({ type: "thread.started", thread_id: "session-demo" }));
+      if (prompt === "first" || prompt === "next") {
+        while (!fs.existsSync(prompt)) await new Promise(resolve => setTimeout(resolve, 50));
+      }
+      fs.writeFileSync(process.argv[process.argv.indexOf("-o")+1], "answer " + prompt);
+      console.log(JSON.stringify({ type: "turn.completed" }));
+    `);
+    const server = spawn(process.execPath, [script("codex-mcp")], {
+      cwd, env: { ...process.env, CODEX_BIN: mock, CODEX_WORKER_JOBS_DIR: jobs },
+    });
+    const lines = createInterface({ input: server.stdout });
+    t.after(async () => {
+      extension.deactivate();
+      fs.writeFileSync(path.join(cwd, "first"), "");
+      fs.writeFileSync(path.join(cwd, "next"), "");
+      lines.close();
+      const closed = once(server, "close");
+      server.stdin.end();
+      await closed;
+      fs.rmSync(cwd, { recursive: true, force: true, maxRetries: 10 });
+    });
+    let id = 0;
+    async function call(name, args, error = false) {
+      const response = once(lines, "line", { signal: AbortSignal.timeout(10000) });
+      server.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: ++id, method: "tools/call",
+        params: { name, arguments: args } }) + "\n");
+      const { result } = JSON.parse((await response)[0]);
+      assert.equal(!!result.isError, error, JSON.stringify(result));
+      return JSON.parse(result.content[0].text);
+    }
+    const { job_id, log_dir } = await call("codex_start", { cwd, prompt: "first", skip_git_repo_check: true });
+    const waiting = promisify(execFile)(process.execPath, [script("wait-job"), job_id,
+      "--jobs-dir", jobs, "--timeout", "25", "--poll-ms", "30000"]);
+    const meta = () => JSON.parse(fs.readFileSync(path.join(log_dir, "meta.json")));
+    for (let n = 0; n < 100 && !meta().session_id; n++) await new Promise(resolve => setTimeout(resolve, 50));
+    assert.equal(meta().session_id, "session-demo");
+    const host = mockHost(jobs, cwd);
+    const { store, ready } = extension.activateWithVscode({
+      subscriptions: [], extensionPath: path.join(root, "vscode-extension"),
+    }, host.vscode);
+    await ready;
+    await host.run("openDetails", store.getJob(job_id));
+    await host.panels[0].receive({ type: "ready" });
+    await host.panels[0].receive({ type: action, prompt: "next" });
+    if (action === "queue") {
+      assert.equal((await call("codex_status", { job_id })).queued_count, 1);
+      assert.equal((await call("codex_status", {})).jobs[0].queued_count, 1);
+      fs.writeFileSync(path.join(cwd, "first"), "");
+    }
+    if (action !== "stop") {
+      for (let n = 0; n < 150 && !meta().superseded_by_job_id; n++)
+        await new Promise(resolve => setTimeout(resolve, 50));
+      const running = await call("codex_result", { job_id });
+      assert.equal(running.status, "running");
+      assert.equal(running.job_id, meta().superseded_by_job_id);
+      assert.ok(running.wait_command.includes(running.job_id));
+      const busy = await call("codex_resume", { job_id, prompt: "busy", acknowledge_user_interventions: true }, true);
+      assert.ok(busy.wait_command.includes(running.job_id));
+      fs.writeFileSync(path.join(cwd, "next"), "");
+    }
+    const wake = JSON.parse((await waiting).stdout);
+    assert.equal(wake.timed_out, false);
+    const [tail] = wake.jobs;
+    const result = await call("codex_result", { job_id });
+    assert.equal(result.requested_job_id, job_id);
+    assert.equal(result.latest_job_id, tail.job_id);
+    assert.equal(result.user_intervened, true);
+    assert.equal(result.thread_interventions.at(-1).kind, "user_" + action);
+    if (action === "stop") {
+      assert.equal(tail.recommended_action, "user_stopped_do_not_auto_restart");
+      assert.equal(result.recommended_action, tail.recommended_action);
+      return;
+    }
+    assert.notEqual(tail.job_id, job_id);
+    assert.equal(tail.status, "completed");
+    assert.equal(result.final_message, "answer next");
+    assert.equal(result.user_interventions[0].prompt_preview, "next");
+    assert.equal((await call("codex_result", { job_id, follow_chain: false })).job_id, job_id);
+    assert.equal((await call("codex_status", { job_id })).latest_job_id, tail.job_id);
+    const guard = await call("codex_resume", { job_id, prompt: "stale" }, true);
+    assert.equal(guard.latest_job_id, tail.job_id);
+    assert.match(guard.error, /acknowledge_user_interventions/);
+    const child = await call("codex_resume", { job_id: tail.job_id, prompt: "again", skip_git_repo_check: true });
+    assert.equal(child.parent_job_id, tail.job_id);
+    const resumed = await call("codex_result", { job_id, wait_seconds: 5 });
+    assert.equal(resumed.latest_job_id, child.job_id);
+    assert.equal(resumed.final_message, "answer again");
+  });
+}

@@ -1,0 +1,121 @@
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  padding: 0;
+  background: var(--vscode-sideBar-background);
+  color: var(--vscode-sideBar-foreground, var(--vscode-foreground));
+  font: var(--vscode-font-size) / 1.45 var(--vscode-font-family);
+  --edge: var(--vscode-contrastBorder, var(--vscode-panel-border, transparent));
+  --blue: var(--vscode-charts-blue, var(--vscode-focusBorder));
+}
+button {
+  cursor: pointer;
+  font: inherit;
+  color: inherit;
+  background: transparent;
+  border: 0;
+  border-radius: 4px;
+  padding: 4px 6px;
+}
+button:hover { background: var(--vscode-toolbar-hoverBackground); }
+button:focus-visible { outline: 2px solid var(--vscode-focusBorder); outline-offset: -2px; }
+.ws-container {
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+  overflow-y: auto;
+  gap: 6px;
+}
+.ws-pane {
+  flex: 1 1 0;
+  min-height: 160px;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.ws-pane.collapsed { flex: 0 0 auto; min-height: 0; }
+.filters { display: flex; flex-wrap: wrap; gap: 4px; padding: 4px 8px 0; }
+.filters button { font-size: .9em; border: 1px solid var(--vscode-focusBorder); border-radius: 12px; }
+.collapsed .ws-body { display: none; }
+.ws-header, .heading, .meta, .tools { display: flex; align-items: center; gap: 6px; }
+.ws-header {
+  position: sticky;
+  top: 0;
+  flex: none;
+  background: var(--vscode-sideBarSectionHeader-background);
+  color: var(--vscode-sideBarSectionHeader-foreground, inherit);
+  padding: 7px 9px;
+  border-bottom: 1px solid var(--edge);
+  border-radius: 0;
+}
+.title, .session { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.title { flex: 1; min-width: 0; text-align: left; }
+.ws-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 6px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.ws-body > * { flex: none; }
+.session, .preview, .meta, .empty { color: var(--vscode-descriptionForeground); }
+.session { font-size: .9em; font-weight: 500; margin: 3px 3px 0; }
+.worker-card {
+  position: relative;
+  border-radius: 9px;
+  border: 1px solid var(--edge);
+  background: var(--vscode-editor-background);
+  transition: transform .15s, border-color .15s;
+}
+.worker-card:hover, .worker-card:focus-within { border-color: var(--vscode-focusBorder); transform: translateY(-1px); }
+.worker-card.active { border-left: 3px solid var(--blue); }
+.open { display: grid; grid-template-columns: minmax(0, 1fr); gap: 7px; padding: 11px; width: 100%; text-align: left; border-radius: inherit; }
+.open:hover { background: var(--vscode-list-hoverBackground); }
+.preview { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; }
+.meta { flex-wrap: wrap; font-size: .88em; }
+.pill { background: var(--vscode-badge-background); color: var(--vscode-badge-foreground); border-radius: 12px; padding: 1px 6px; }
+.heading .pill, .ws-header .pill { font-size: .85em; max-width: 70%; }
+.status, .accent { color: var(--blue); background: color-mix(in srgb, currentColor 10%, transparent); }
+.status[data-state="completed"] { color: var(--vscode-testing-iconPassed); }
+.status[data-state="failed"], .stop { color: var(--vscode-errorForeground); }
+.status:is([data-state="recovering"], [data-state="stalled"], [data-state="reconnecting"]) { color: var(--vscode-editorWarning-foreground); }
+.active .status::before {
+  content: "";
+  display: inline-block;
+  width: .58em;
+  height: .58em;
+  margin-right: 5px;
+  border-radius: 50%;
+  background: currentColor;
+  animation: pulse 1.8s ease-in-out infinite;
+}
+@keyframes pulse { 50% { opacity: .35; } }
+.tools {
+  position: absolute;
+  bottom: 4px;
+  right: 4px;
+  max-width: calc(100% - 8px);
+  flex-wrap: wrap;
+  gap: 1px;
+  padding: 2px;
+  background: var(--vscode-editorWidget-background, var(--vscode-editor-background));
+  border: 1px solid var(--edge);
+  border-radius: 6px;
+  font-size: .88em;
+  opacity: 0;
+  pointer-events: none;
+}
+.worker-card:hover .tools, .worker-card:focus-within .tools { opacity: 1; pointer-events: auto; }
+.empty { display: grid; margin: auto; padding: 18px; gap: 10px; text-align: center; }
+.empty strong { color: var(--vscode-foreground); font-size: 1.1em; }
+.empty button { background: var(--vscode-button-secondaryBackground); color: var(--vscode-button-secondaryForeground); }
+.empty button:hover { background: var(--vscode-button-secondaryHoverBackground); }
+@media (prefers-reduced-motion: reduce) {
+  .active .status::before { animation: none; }
+  .worker-card:hover, .worker-card:focus-within { transform: none; transition: none; }
+}
+@media (hover: none) {
+  .tools { position: static; opacity: 1; pointer-events: auto; margin: 4px; }
+}

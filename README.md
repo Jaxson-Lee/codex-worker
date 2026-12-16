@@ -2,6 +2,12 @@
 
 一个面向 Google Antigravity（`agy` / IDE / App）的零依赖插件：把本机 **OpenAI Codex CLI** 封装为异步 MCP Worker，支持自然语言派活、实时进度与可读时间线日志、自动发现最新可用模型、多轮续聊返工、独立 Code Review 以及跨平台进程树清理。
 
+## v1.6.0 更新
+
+VS Code 侧栏按工作区展示会话卡片，点击即可在同一面板查看多轮对话、命令和文件变更。运行时可用 **Steer** 立即改向、**Queue** 排队续跑或 **Stop** 停止任务。
+
+`wait-job` 自动跟随改向和排队产生的子任务。`codex_result` 默认读取最新结果，传入 `follow_chain: false` 可查看原任务。收到 `user_stopped_do_not_auto_restart` 时请勿自动重启。续跑前先读 `thread_interventions`，再对 `latest_job_id` 调用 `codex_resume`。审查和续跑均支持 `worktree` 与 `skip_git_repo_check`。
+
 ## 功能一览（8 个 MCP 工具）
 
 | 工具 | 作用 |
@@ -62,9 +68,9 @@ Resilient Job Supervisor 会区分传输重连、HTTPS 回退和任务失败。S
 - 使用 `node server/worker-ctl.mjs resume --job-id <id> --prompt "继续检查"` 续聊，或用 `retry --job-id <id>` 重跑原始提示。两者都会新建关联任务。
 - Task Diff Snapshots 将任务前后的文件内容与归属信息记录到任务目录。快照可用时 **Open Diff** 展示任务差异，否则打开当前 Git 差异。**Open Current Git Diff** 始终查看当前工作区，可能包含其他编辑。
 
-## VS Code Worker Workbench（v1.5.0）
+## VS Code Worker Workbench（v1.6.0）
 
-点击任务打开详情 WebviewPanel，可查看计划进度、配对的命令卡片、Markdown 结果和变更，也可直接 Resume 或 Retry。用 **Switch Task** 快速切换任务，按状态筛选，或查看重连、HTTPS 回退、停滞与恢复状态。通知按工作区范围合并，可只接收失败通知。
+点击会话卡片打开聊天面板，可查看计划进度、配对的命令卡片、Markdown 结果和变更，也可直接 Resume 或 Retry。用 **Switch Task** 快速切换任务，按状态筛选，或查看重连、HTTPS 回退、停滞与恢复状态。通知按工作区范围合并，可只接收失败通知。
 
 在仓库根目录运行以下命令之一，将扩展链接到编辑器，然后重新加载窗口。无需 `npm install`，以后执行 `git pull` 并重载窗口即可更新。
 

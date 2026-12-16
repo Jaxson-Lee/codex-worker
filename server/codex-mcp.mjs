@@ -25,11 +25,17 @@ import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
 import { promisify } from "node:util";
+import {
+  resolveSafeJobDir, isPidAlive, readJsonSafe, writeJsonAtomic, withJobLock,
+  cancel, steer, steerAck, queue, queuedItems,
+} from "./control-protocol.mjs";
+
+import { walkThreadChain, summarizeInterventions, checkResumeGuard, isUserStop } from "./thread-chain.mjs";
 
 const execFileAsync = promisify(execFile);
 
 const SERVER_NAME = "codex-worker";
-const SERVER_VERSION = "1.5.0";
+const SERVER_VERSION = "1.6.0";
 const COORDINATOR_STARTED_AT = nowIso();
 const COORDINATOR_PID = process.ppid || process.pid;
 const COORDINATOR_ID = (
@@ -291,23 +297,13 @@ function generateJobId(label) {
   return slug ? `${stamp}-${slug}-${rand}` : `${stamp}-${rand}`;
 }
 
-function isPidAlive(pid) {
-  if (!pid || typeof pid !== "number") return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 async function killProcessTree(pid) {
   if (!pid) return;
   if (process.platform === "win32") {
     try {
       await execFileAsync("taskkill", ["/PID", String(pid), "/T", "/F"], {
         windowsHide: true,
-        timeout: 10000,
+        timeout: 3000,
       });
       return;
     } catch {
@@ -432,9 +428,7 @@ const waitHint = "Launch wait_command with background run_command (WaitMsBeforeA
 const activeJobs = new Map();
 
 function jobDirOf(jobId) {
-  // Prevent path traversal
-  const safeId = path.basename(String(jobId));
-  return path.join(JOBS_ROOT, safeId);
+  return resolveSafeJobDir(JOBS_ROOT, jobId);
 }
 
 function readMeta(jobId) {
@@ -449,11 +443,21 @@ function readMeta(jobId) {
 
 function writeMeta(meta) {
   const dir = jobDirOf(meta.job_id);
-  fs.mkdirSync(dir, { recursive: true });
-  const metaPath = path.join(dir, "meta.json");
-  const tmpPath = `${metaPath}.tmp`;
-  fs.writeFileSync(tmpPath, JSON.stringify(meta, null, 2), "utf8");
-  fs.renameSync(tmpPath, metaPath);
+  withJobLock(dir, () => {
+    const disk = readJsonSafe(path.join(dir, "meta.json"));
+    // Late coordinator lookups must not undo a detached continuation.
+    if (disk && disk.status !== "running") {
+      if (meta.coordinator_name && !disk.coordinator_name)
+        writeJsonAtomic(path.join(dir, "meta.json"), { ...disk, coordinator_name: meta.coordinator_name });
+      return;
+    }
+    meta.queued_count = queue.read(dir)?.items?.length ?? 0;
+    if (meta.status === "cancelled" && !meta.cancelled_by) {
+      meta.cancelled_by = "coordinator";
+      meta.cancel_reason = "coordinator_cancel";
+    }
+    writeJsonAtomic(path.join(dir, "meta.json"), meta);
+  });
 }
 
 function appendLine(filePath, text) {
@@ -756,16 +760,18 @@ const missing = { exists: false };
 const skipped = { exists: true, truncated: true };
 
 async function boundedCapture(job, capture, ms) {
-  const controller = new AbortController();
+  const controller = job.activeCaptureController = new AbortController();
   let timer;
   try {
     await Promise.race([
       capture(job, controller.signal),
+      new Promise(resolve => controller.signal.addEventListener("abort", resolve, { once: true })),
       new Promise(resolve => { timer = setTimeout(resolve, ms); }),
     ]);
   } catch { /* Git and snapshots are optional. */ }
   finally {
     clearTimeout(timer);
+    job.activeCaptureController = null;
     controller.abort();
   }
 }
@@ -929,7 +935,10 @@ async function captureChanges(job, signal) {
 /**
  * Spawn a Codex CLI subprocess and attach streaming collectors.
  */
+const meaningfulMs = setting("MEANINGFUL_STALL_SEC", 900, 60, 7200) * 1000;
+
 function spawnCodexJob({
+  actor = "coordinator", intervention_kind = null, root_job_id, pending = [],
   origin,
   mode,
   args,
@@ -970,6 +979,9 @@ function spawnCodexJob({
   const meta = {
     job_id: jobId,
     ...origin,
+    root_job_id: root_job_id || (parent_job_id && (readMeta(parent_job_id)?.root_job_id || parent_job_id)) || jobId,
+    actor, intervention_kind, cancelled_by: null, cancel_reason: null,
+    superseded_by_job_id: null, continued_by_job_ids: [], queued_count: pending.length,
     coordinator_pid: COORDINATOR_PID,
     coordinator_started_at: origin.coordinator_started_at || COORDINATOR_STARTED_AT,
     workspace_name: path.basename(path.resolve(cwd)) || path.resolve(cwd),
@@ -1029,6 +1041,7 @@ function spawnCodexJob({
   };
 
   if (prompt) fs.writeFileSync(path.join(dir, "prompt.txt"), String(prompt), { mode: 0o600 });
+  if (pending.length) queue.write(dir, { items: pending });
   writeMeta(meta);
   let resolveStarted;
   const startedPromise = new Promise(resolve => { resolveStarted = resolve; });
@@ -1058,18 +1071,41 @@ function spawnCodexJob({
 
   const marker = path.join(dir, "cancel.requested");
   const controller = new AbortController();
-  job.abortBackoff = () => controller.abort();
-  job.cancel = () => {
-    if (job.cancelRequested || meta.finished_at) return;
+  // cleanupOnExit also calls abortBackoff while snapshots may still be running.
+  job.abortBackoff = () => {
+    job.activeCaptureController?.abort();
+    controller.abort();
+    clearTimeout(job.steerTimer);
+  };
+  job.cancel = (actor = "coordinator", reason = "coordinator_cancel") => {
+    if (meta.finished_at) return;
+    if (job.cancelRequested && meta.cancel_reason !== "user_steer") return;
+    meta.cancelled_by = actor;
+    meta.cancel_reason = reason;
     job.cancelRequested = true;
     job.abortBackoff();
-    if (job.child) void killProcessTree(job.child.pid);
+    if (job.child && !job.killing) job.killing = killProcessTree(job.child.pid);
   };
 
   function checkCancel() {
-    if (fs.existsSync(marker)) {
-      try { fs.unlinkSync(marker); } catch {}
-      job.cancel();
+    if (meta.finished_at) return true;
+    const stop = fs.existsSync(path.join(dir, "cancel.json")) && cancel.read(dir);
+    if (stop || fs.existsSync(marker)) {
+      if (stop?.actor === "user") job.cancel("user", "user_stop");
+      else job.cancel();
+    } else if (!job.cancelRequested) {
+      if (!job.steering && fs.existsSync(path.join(dir, "steer.json"))) {
+        const request = steer.read(dir);
+        if (request?.request_id && typeof request.prompt === "string" && request.prompt.trim()) {
+          job.steering = request;
+          meta.phase = "steering";
+          job.metaDirty = true;
+          job.activeCaptureController?.abort();
+          if (!meta.session_id && job.child)
+            job.steerTimer = setTimeout(() => job.cancel("user", "user_steer"), 2500);
+        }
+      }
+      if (job.steering && (meta.session_id || !job.child)) job.cancel("user", "user_steer");
     }
     return job.cancelRequested;
   }
@@ -1102,7 +1138,7 @@ function spawnCodexJob({
     job.turnFailed = false;
     const started = Date.now();
     const child = spawn(executable, binaryArgs(cliArgs), {
-      cwd: worktreePath ? meta.effective_cwd : meta.cwd,
+      cwd: meta.effective_cwd || meta.cwd,
       windowsHide: true,
       detached: process.platform !== "win32",
       shell: NEEDS_WINDOWS_SHELL,
@@ -1117,10 +1153,11 @@ function spawnCodexJob({
     meta.transport.mode = "websocket";
     meta.transport.reconnect_attempt = 0;
     meta.current_activity = resume ? "Resuming Codex..." : "Starting Codex...";
+    let reconnectSince = null;
     let recentStderr = "";
     let supersededByWatchdog = false;
     let stallReason = null;
-    let spawnError;
+    let spawnError, transientError;
     child.stdin.on("error", err => appendLine(paths.stderr, "[stdin] " + err.message));
     child.stdin.end(String(input ?? ""));
 
@@ -1140,6 +1177,15 @@ function spawnCodexJob({
       try { event = JSON.parse(trimmed); }
       catch { return appendTimeline(job, "STDOUT", truncate(trimmed, 240)); }
       processCodexEvent(job, event);
+      // Keep recoverable errors private until the attempt's exit is classified.
+      if (meta.error && classifyFailure({ meta, exitCode: 1, recentStderr }) === "network_error") {
+        transientError = meta.error;
+        meta.error = null;
+      }
+      if (meta.health === "reconnecting" && meta.transport.reconnect_attempt >= meta.transport.reconnect_max)
+        reconnectSince ??= Date.now();
+      else if (meta.health === "healthy") reconnectSince = null;
+      if (job.steering && meta.session_id) checkCancel();
     });
     collect(child.stderr, line => {
       meta.stats.stderr_lines++;
@@ -1153,8 +1199,10 @@ function spawnCodexJob({
       const idle = Date.now() - Math.max(started, Date.parse(meta.last_output_at || meta.started_at));
       const net = meta.transport;
       if (meta.health === "reconnecting" && net.reconnect_max > 0 &&
-          net.reconnect_attempt >= net.reconnect_max && idle >= reconnectMs) {
+          net.reconnect_attempt >= net.reconnect_max && reconnectSince !== null && Date.now() - reconnectSince >= reconnectMs) {
         stallReason = "reconnect_stall";
+      } else if (Date.now() - Math.max(started, Date.parse(meta.last_meaningful_event_at || meta.started_at)) >= meaningfulMs) {
+        stallReason = "meaningful_stall";
       } else if (idle >= stallMs) {
         stallReason = "idle_stall";
       } else return;
@@ -1172,6 +1220,7 @@ function spawnCodexJob({
         settled = true;
         clearInterval(watchdog);
         job.child = null;
+        if (exitCode !== 0 || job.turnFailed) meta.error ||= transientError || null;
         resolve({ exitCode, signal, recentStderr, stallReason, spawnError });
       };
       child.once("error", err => {
@@ -1186,13 +1235,69 @@ function spawnCodexJob({
   }
 
   async function finish(status, outcome = {}) {
-    clearInterval(cancelTimer);
-    clearInterval(flushTimer);
     if (meta.finished_at) return;
     resolveStarted();
-    await boundedCapture(job, captureChanges, 8000);
+    if (!checkCancel()) await boundedCapture(job, captureChanges, 8000);
+    if (job.killing) await job.killing;
     job.baseline = job.dirty = null;
     if (meta.finished_at) return;
+    clearInterval(cancelTimer);
+    clearInterval(flushTimer);
+    try {
+      withJobLock(dir, () => commitFinish(status, outcome));
+    } catch (err) {
+      // Never repeat dispatch if an artifact write failed after child creation.
+      meta.warnings.push(err.message);
+      if (!meta.finished_at) {
+        meta.finished_at = nowIso();
+        meta.status = meta.phase = meta.superseded_by_job_id
+          ? (job.cancelRequested ? "cancelled" : "completed") : "failed";
+        meta.error = err.message;
+        meta.health = "fatal";
+      }
+      try { writeMeta(meta); } catch (writeError) { meta.warnings.push(writeError.message); }
+    } finally {
+      job.resolveDone(meta);
+      job.assistantMessages.length = job.recentTimeline.length = 0;
+      job.fileActions.clear();
+      job.itemStartedAt.clear();
+      activeJobs.delete(jobId);
+    }
+  }
+
+  function commitFinish(status, outcome) {
+    // Serialize the last control read with CLI submissions and terminal publication.
+    if (checkCancel()) status = "cancelled";
+    const request = job.steering || steer.read(dir);
+    const steering = meta.cancel_reason === "user_steer";
+    const items = queuedItems(dir);
+    let successor;
+    let dispatchError;
+    if (steering || (status === "completed" && items.length)) {
+      try {
+        successor = spawnContinuation(meta, steering ? "steer" : "queue",
+          steering ? request.prompt : items[0].prompt, {
+            actor: "user", intervention_kind: steering ? "user_steer" : "user_queue",
+            pending: steering ? items : items.slice(1),
+          });
+      } catch (err) {
+        dispatchError = err.message;
+        meta.error = dispatchError;
+        status = "failed";
+      }
+      if (successor) {
+        meta.superseded_by_job_id = successor.meta.job_id;
+        if (items.length) queue.write(dir, { items: [] });
+        appendTimeline(job, steering ? "USER_STEER" : "USER_QUEUE_DISPATCH",
+          steering ? "User steered task" : "Dispatched queued message", undefined,
+          { job_id: successor.meta.job_id });
+      }
+    } else if (meta.cancel_reason === "user_stop") {
+      appendTimeline(job, "USER_STOP", "Stopped by user");
+    } else if (status === "failed" && outcome.stallReason) {
+      meta.cancelled_by = "watchdog";
+      meta.cancel_reason = "stall";
+    }
     meta.finished_at = nowIso();
     meta.exit_code = outcome.exitCode ?? null;
     meta.signal = outcome.signal ?? null;
@@ -1207,14 +1312,24 @@ function spawnCodexJob({
       if (status === "completed" && meta.error && !meta.warnings.includes(meta.error))
         meta.warnings.push(meta.error);
       meta.error = null;
-      meta.current_activity = status === "completed" ? "Completed" : "Cancelled by user";
+      meta.current_activity = status === "completed" ? "Completed" : "Cancelled by " + meta.cancelled_by;
     }
     try {
+      if (!fs.existsSync(paths.lastMessage) && job.assistantMessages.length)
+        fs.writeFileSync(paths.lastMessage, job.assistantMessages.join("\n\n"), { mode: 0o600 });
       const text = fs.readFileSync(paths.lastMessage, "utf8").trim();
       if (text) meta.last_message_preview = truncate(text, 300);
     } catch { /* No final message. */ }
-    try { writeMeta(meta); } catch (err) { meta.warnings.push(err.message); }
-    job.resolveDone(meta);
+    writeMeta(meta);
+    if (request) {
+      steerAck.write(dir, {
+        request_id: request.request_id, at: nowIso(), ok: Boolean(successor),
+        ...(successor ? { job_id: successor.meta.job_id } : { error: dispatchError || "Cancelled" }),
+      });
+      steer.remove(dir);
+    }
+    if (fs.existsSync(marker)) fs.rmSync(marker, { force: true });
+    cancel.remove(dir);
   }
 
   async function supervise() {
@@ -1250,7 +1365,7 @@ function spawnCodexJob({
         if (!job.cancelRequested) throw err;
       }
     }
-    finish("cancelled");
+    return finish("cancelled");
   }
 
   supervise().catch(err => {
@@ -1287,23 +1402,20 @@ function buildCommonOptions({ model, reasoning_effort, worktree, skip_git_repo_c
   return opts;
 }
 
-// The detached UI runner shares the same supervisor, persistence and cancellation marker.
-export function launchLocalJob(action, parentId, input) {
-  if (!/^[\w-][\w.-]*$/.test(parentId)) throw new Error("Invalid job ID");
-  const parent = readMeta(parentId);
-  if (!parent) throw new Error("Job not found: " + parentId);
-  if (!["resume", "retry"].includes(action)) throw new Error("Invalid local action");
-  const resume = action === "resume";
-  if (resume && parent.status === "running") throw new Error("Parent job is still running");
-  if (resume && !parent.session_id) throw new Error("Missing session_id");
-  const prompt = resume ? (input ?? "Continue the previous task.") :
-    fs.readFileSync(path.join(jobDirOf(parentId), "prompt.txt"), "utf8");
+function spawnContinuation(parent, action, input, options) {
+  const { job_id: parentId, model, reasoning_effort, session_id, coordinator_started_at } = parent;
+  const cwd = parent.effective_cwd || parent.cwd;
+  const resume = action !== "retry" && Boolean(session_id);
+  const original = path.join(jobDirOf(parentId), "prompt.txt");
+  let prompt = action === "retry" ? fs.readFileSync(original, "utf8") : input ?? "Continue the previous task.";
   if (!prompt.trim()) throw new Error("Empty prompt");
-  const { cwd, model, reasoning_effort, session_id, coordinator_started_at } = parent;
+  if (!resume && action !== "retry") {
+    const prior = fs.existsSync(original) ? fs.readFileSync(original, "utf8") : parent.prompt_preview || "";
+    prompt = prior + "\n\n[User Steering Instruction]:\n" + prompt;
+  }
   const sandbox = parent.sandbox || "workspace-write";
   const common = buildCommonOptions({ model, reasoning_effort,
-    skip_git_repo_check: parent.command?.includes("--skip-git-repo-check"),
-    worktree: parent.command?.includes("--worktree") });
+    skip_git_repo_check: parent.command?.includes("--skip-git-repo-check") });
   const args = resume
     ? ["exec", "resume", "--json", "-o", "__LAST_MESSAGE_PATH__", ...common, String(session_id), "-"]
     : ["exec", "--json", "--color", "never", "-C", path.resolve(cwd), "-s", sandbox,
@@ -1311,7 +1423,55 @@ export function launchLocalJob(action, parentId, input) {
   return spawnCodexJob({
     origin: { ...coordinator({}, parent), coordinator_started_at },
     mode: resume ? "resume" : "exec", label: action, args, cwd, prompt, sandbox, model,
-    reasoning_effort, parent_job_id: parentId, initial_session_id: session_id,
+    worktreePath: parent.change_attribution === "worktree" ? cwd : undefined,
+    reasoning_effort, parent_job_id: parentId, initial_session_id: resume ? session_id : null,
+    root_job_id: parent.root_job_id || parent.parent_job_id || parentId,
+    actor: options.actor, intervention_kind: options.intervention_kind, pending: options.pending,
+  });
+}
+
+export function launchLocalJob(action, parentId, input, options = {}) {
+  const dir = jobDirOf(parentId);
+  if (!fs.existsSync(dir)) throw new Error("Job not found: " + parentId);
+  return withJobLock(dir, () => {
+    const parent = readMeta(parentId);
+    if (parent?.job_id !== parentId) throw new Error("Job not found: " + parentId);
+    if (!["resume", "retry", "steer", "queue"].includes(action)) throw new Error("Invalid local action");
+    const fallback = action === "steer" || action === "queue";
+    const orphan = parent.status === "running";
+    if (orphan && (!fallback || isPidAlive(parent.supervisor_pid) || isPidAlive(parent.pid)))
+      throw new Error("Parent job is still running");
+    if (action === "resume" && !parent.session_id) throw new Error("Missing session_id");
+    if (fallback && parent.superseded_by_job_id) throw new Error("Job already superseded by " + parent.superseded_by_job_id);
+    const actor = options.actor || (fallback ? "user" : "coordinator");
+    const pending = orphan ? queuedItems(dir) : [];
+    if (orphan && action === "queue" && pending.length) {
+      pending.push({ id: crypto.randomUUID(), actor, prompt: input, created_at: nowIso() });
+      input = pending.shift().prompt;
+    }
+    const child = spawnContinuation(parent, action, input, {
+      actor, pending, intervention_kind: options.intervention_kind ??
+        (orphan ? "user_" + action : actor === "user" ? "user_followup" : null),
+    });
+    parent.root_job_id = child.meta.root_job_id;
+    if (orphan) {
+      parent.status = parent.phase = action === "steer" ? "cancelled" : "interrupted";
+      parent.finished_at = nowIso();
+      parent.cancelled_by = action === "steer" ? "user" : null;
+      parent.cancel_reason = action === "steer" ? "user_steer" : null;
+      parent.superseded_by_job_id = child.meta.job_id;
+      if (pending.length) queue.write(dir, { items: [] });
+      parent.queued_count = 0;
+      parent.stats ??= { events: 0 };
+      appendTimeline({ meta: parent, paths: { timeline: path.join(dir, "timeline.jsonl") },
+        recentTimeline: [], listeners: [] }, action === "steer" ? "USER_STEER" : "USER_QUEUE_DISPATCH",
+        "Continued orphaned job", undefined, { job_id: child.meta.job_id });
+    } else {
+      (parent.continued_by_job_ids ??= []).push(child.meta.job_id);
+    }
+    if (orphan) writeMeta(parent);
+    else writeJsonAtomic(path.join(dir, "meta.json"), parent);
+    return child;
   });
 }
 
@@ -1564,6 +1724,7 @@ async function handleCodexReview(args) {
       return handleCodexStart({
         ...coordinator(args),
         prompt: combinedPrompt,
+        worktree: args.worktree, worktree_path: args.worktree_path,
         cwd,
         sandbox: "read-only",
         model: args.model,
@@ -1602,7 +1763,7 @@ async function handleCodexReview(args) {
   };
 }
 
-async function handleCodexResume(args) {
+function launchResume(args) {
   const prompt = args?.prompt;
   if (!prompt || !String(prompt).trim()) {
     throw new Error("`prompt` is required to resume a session.");
@@ -1610,7 +1771,7 @@ async function handleCodexResume(args) {
 
   let sessionId = args.session_id || null;
   let cwd = args.cwd || null;
-  let parentJobId = args.job_id || null;
+  const parentJobId = args.job_id || null;
   let prevMeta = null;
 
   if (parentJobId) {
@@ -1619,13 +1780,12 @@ async function handleCodexResume(args) {
     if (!prevMeta) {
       throw new Error(`Job not found: ${parentJobId}`);
     }
-    if (prevMeta.status === "running") {
-      throw new Error(
-        `Job ${parentJobId} is still running. Wait for it to finish or cancel it before resuming.`
-      );
-    }
+    const guard = checkResumeGuard(JOBS_ROOT, parentJobId, {
+      acknowledgeUserInterventions: args.acknowledge_user_interventions,
+    });
+    if (!guard.allowed) throw Object.assign(new Error(guard.error), { guard });
     sessionId = sessionId || prevMeta.session_id;
-    cwd = cwd || prevMeta.cwd;
+    cwd = cwd || prevMeta.effective_cwd || prevMeta.cwd;
   }
 
   if (!sessionId) {
@@ -1667,6 +1827,19 @@ async function handleCodexResume(args) {
     parent_job_id: parentJobId,
     initial_session_id: sessionId,
   });
+  if (parentJobId) {
+    (prevMeta.continued_by_job_ids ??= []).push(job.meta.job_id);
+    writeJsonAtomic(path.join(jobDirOf(parentJobId), "meta.json"), prevMeta);
+  }
+  return job;
+}
+
+async function handleCodexResume(args) {
+  // Check and publish under the same lock used by worker-ctl continuations.
+  const job = args?.job_id
+    ? withJobLock(jobDirOf(args.job_id), () => launchResume(args))
+    : launchResume(args);
+  const { parent_job_id: parentJobId, session_id: sessionId } = job.meta;
   await job.startedPromise;
 
   return {
@@ -1681,6 +1854,27 @@ async function handleCodexResume(args) {
     log_dir: job.meta.log_dir,
     wait_command: buildWaitCommand(job.meta.job_id),
     hint: waitHint,
+  };
+}
+
+function queuedCount(meta) {
+  // worker-ctl can edit the queue between supervisor updates.
+  return meta.status === "running"
+    ? queue.read(jobDirOf(meta.job_id))?.items?.length ?? meta.queued_count ?? 0
+    : meta.queued_count ?? 0;
+}
+
+function threadStatus(meta, thread) {
+  return {
+    root_job_id: meta.root_job_id || meta.parent_job_id || meta.job_id,
+    actor: meta.actor || "coordinator",
+    intervention_kind: meta.intervention_kind ?? null,
+    superseded_by_job_id: meta.superseded_by_job_id ?? null,
+    latest_job_id: thread.latestJobId,
+    queued_count: queuedCount(meta),
+    user_intervened: thread.userIntervened,
+    cancelled_by: meta.cancelled_by ?? null,
+    cancel_reason: meta.cancel_reason ?? null,
   };
 }
 
@@ -1709,6 +1903,7 @@ async function handleCodexStatus(args) {
     return {
       job_id: meta.job_id,
       ...jobOrigin(meta),
+      ...threadStatus(meta, walkThreadChain(JOBS_ROOT, jobId)),
       label: meta.label,
       mode: meta.mode,
       status: meta.status,
@@ -1757,6 +1952,16 @@ async function handleCodexStatus(args) {
     seen.set(id, j.meta);
   }
 
+  // Reuse the dashboard snapshot rather than rescanning legacy jobs per row.
+  const intervened = new Set();
+  for (const meta of seen.values()) {
+    if (!summarizeInterventions([meta]).length) continue;
+    let id = meta.job_id;
+    while (id && !intervened.has(id)) {
+      intervened.add(id);
+      id = seen.get(id)?.parent_job_id;
+    }
+  }
   const sorted = [...seen.values()]
     .sort((a, b) => Date.parse(b.started_at || 0) - Date.parse(a.started_at || 0))
     .slice(0, limit);
@@ -1773,6 +1978,11 @@ async function handleCodexStatus(args) {
       return {
         job_id: m.job_id,
         ...jobOrigin(m),
+        root_job_id: m.root_job_id || m.parent_job_id || m.job_id,
+        actor: m.actor || "coordinator",
+        user_intervened: intervened.has(m.job_id),
+        superseded_by_job_id: m.superseded_by_job_id ?? null,
+        queued_count: queuedCount(m),
         label: m.label,
         mode: m.mode,
         status: m.status,
@@ -1874,13 +2084,17 @@ async function handleCodexLogs(args) {
 }
 
 async function handleCodexResult(args, progressToken) {
-  const jobId = args?.job_id;
-  if (!jobId) throw new Error("`job_id` is required.");
+  const requested = args?.job_id;
+  if (!requested) throw new Error("`job_id` is required.");
 
   const waitSeconds = Math.max(0, Math.min(Number(args.wait_seconds || 0), 120));
-  const active = activeJobs.get(jobId);
-
-  if (active && active.meta.status === "running" && waitSeconds > 0) {
+  const deadline = Date.now() + waitSeconds * 1000;
+  let thread, jobId, active;
+  while (true) {
+    thread = walkThreadChain(JOBS_ROOT, requested);
+    jobId = args.follow_chain === false ? requested : thread.latestJobId;
+    active = activeJobs.get(jobId);
+    if (!active || active.meta.status !== "running" || !(Date.now() < deadline)) break;
     const notify = (entry) => sendJson({
       jsonrpc: "2.0",
       method: "notifications/progress",
@@ -1895,7 +2109,7 @@ async function handleCodexResult(args, progressToken) {
     try {
       await Promise.race([
         active.donePromise,
-        new Promise((resolve) => { timer = setTimeout(resolve, waitSeconds * 1000); }),
+        new Promise((resolve) => { timer = setTimeout(resolve, deadline - Date.now()); }),
       ]);
     } finally {
       clearTimeout(timer);
@@ -1945,6 +2159,10 @@ async function handleCodexResult(args, progressToken) {
 
   return {
     job_id: meta.job_id,
+    requested_job_id: requested,
+    ...threadStatus(meta, thread),
+    thread_interventions: thread.interventions,
+    user_interventions: thread.interventions,
     label: meta.label,
     status: meta.status,
     session_id: meta.session_id,
@@ -1974,7 +2192,11 @@ async function handleCodexResult(args, progressToken) {
     ...(git ? { git_summary: git } : {}),
     ...telemetry(meta),
     current_activity: meta.current_activity,
-    ...(meta.status === "running" ? {
+    ...(isUserStop(meta) ? {
+      recommended_action: "user_stopped_do_not_auto_restart",
+    } : thread.chainError ? {
+      chain_error: thread.chainError, recommended_action: "inspect_logs",
+    } : meta.status === "running" ? {
       wait_command: buildWaitCommand(meta.job_id),
       recommended_action: "wait_via_background_watcher",
       next_poll_after_seconds: 60,
@@ -2116,6 +2338,16 @@ const TOOLS = [
     inputSchema: {
       type: "object",
       properties: {
+        worktree: {
+          type: "boolean",
+          default: false,
+          description: "If true, isolate Codex changes in a managed Git worktree.",
+        },
+        skip_git_repo_check: {
+          type: "boolean",
+          default: false,
+          description: "Allow running Codex outside a Git repository.",
+        },
         ...coordinatorProperties,
         cwd: {
           type: "string",
@@ -2157,6 +2389,17 @@ const TOOLS = [
     inputSchema: {
       type: "object",
       properties: {
+        worktree: {
+          type: "boolean",
+          default: false,
+          description: "If true, isolate Codex changes in a managed Git worktree.",
+        },
+        skip_git_repo_check: {
+          type: "boolean",
+          default: false,
+          description: "Allow running Codex outside a Git repository.",
+        },
+        acknowledge_user_interventions: { type: "boolean", default: false },
         ...coordinatorProperties,
         job_id: {
           type: "string",
@@ -2254,6 +2497,7 @@ const TOOLS = [
     inputSchema: {
       type: "object",
       properties: {
+        follow_chain: { type: "boolean", default: true },
         job_id: {
           type: "string",
           description: "Target job ID.",
@@ -2402,6 +2646,7 @@ async function handleMessage(msg) {
             {
               type: "text",
               text: JSON.stringify({
+                ...toolErr?.guard,
                 error: toolErr?.message || String(toolErr),
               }),
             },

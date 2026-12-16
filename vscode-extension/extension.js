@@ -7,10 +7,12 @@ const { createJobWatcher } = require("./src/data/jobWatcher");
 const { readTimelineIncremental, formatTimelineLine } = require("./src/data/timelineReader");
 const { createDiffService } = require("./src/services/diffService");
 const { createControlClient } = require("./src/services/controlClient");
-const { createWorkersTreeProvider } = require("./src/views/workersTree");
+const { createWorkersSidebarViewProvider } = require("./src/views/workersSidebarView");
 const { createStatusBarController } = require("./src/views/statusBar");
 const { createNotificationService } = require("./src/views/notifications");
-const { createWorkerDetailManager } = require("./src/views/workerDetailPanel");
+const { createWorkerChatManager } = require("./src/views/workerChatPanel");
+const { createTranscriptBuilder } = require("./src/data/transcriptBuilder");
+const { renderSafeMarkdown } = require("./src/views/markdownSafe");
 
 function createLogs(window) {
   const channels = new Map();
@@ -69,8 +71,8 @@ function activateWithVscode(context, vscode) {
   const deps = { vscode, store };
   const diffService = own(createDiffService(deps));
   const controlClient = own(createControlClient({ ...deps, extensionPath: context.extensionPath }));
-  const tree = own(createWorkersTreeProvider({ ...deps, diffService }));
-  tree.setTreeView(own(window.createTreeView("codexWorker.jobsView", { treeDataProvider: tree })));
+  const extensionUri = context.extensionUri || Uri.file(context.extensionPath || __dirname);
+  const transcriptBuilder = createTranscriptBuilder({ diffService, renderSafeMarkdown });
   own(createStatusBarController(deps));
   own(createNotificationService(deps));
   const logs = own(createLogs(window));
@@ -113,18 +115,27 @@ function activateWithVscode(context, vscode) {
     openFile: (job, file) => openFile(Uri.file(path.resolve(job.meta.effective_cwd || job.meta.cwd, file))),
     copyText: text => vscode.env.clipboard.writeText(text),
   };
-  const detailManager = own(createWorkerDetailManager({ ...deps, actions, controlClient, diffService,
-    extensionUri: context.extensionUri || Uri.file(context.extensionPath || __dirname) }));
+  const chatManager = own(createWorkerChatManager({ ...deps, actions, controlClient, diffService,
+    extensionUri, transcriptBuilder }));
+  const sidebarProvider = own(createWorkersSidebarViewProvider({
+    ...deps, extensionUri, controlClient, actions: {
+      ...actions, openThread: job => openDetails(job),
+      openThreadDiff: job => openDetails(job, "changes"),
+    },
+  }));
+  own(window.registerWebviewViewProvider("codexWorker.workersView", sidebarProvider, {
+    webviewOptions: { retainContextWhenHidden: true },
+  }));
   const jobOf = item => item.job || item;
   function openDetails(item, tab) {
     const job = jobOf(item);
     if (job.meta.status === "failed") store.markFailuresSeen();
-    return detailManager.open(job, tab);
+    return chatManager.open(job, tab);
   }
   async function launch(request) {
     const reply = await request;
     await store.refresh(true);
-    detailManager.open(store.getJob(reply.job_id) || reply.job_id);
+    chatManager.open(store.getJob(reply.job_id) || reply.job_id);
     return reply;
   }
   async function switchTask() {
@@ -146,7 +157,7 @@ function activateWithVscode(context, vscode) {
   }
   const handlers = {
     refresh: () => store.refresh(true),
-    reveal() { store.markFailuresSeen(); return execute("codexWorker.jobsView.focus"); },
+    reveal() { store.markFailuresSeen(); return execute("codexWorker.workersView.focus"); },
     openDetails, switchTask,
     async filterStatus() {
       const pick = await window.showQuickPick(["all", "running", "attention", "failed", "completed"]);
@@ -159,7 +170,7 @@ function activateWithVscode(context, vscode) {
     openJobsDir: () => revealDir(store.getJobsDir()),
     openSettings: () => execute("workbench.action.openSettings", "codexWorker"),
     openJobDirectory: actions.openJobDir,
-    openLogs: item => openDetails(item, "activity"),
+    openLogs: item => openDetails(item, "diagnostics"),
     openOutputChannel: item => actions.openLogs(jobOf(item)),
     openStderr: actions.openStderr,
     openRawEvents: actions.openRawEvents, openResult: actions.openResultFile, openFile,
@@ -181,7 +192,10 @@ function activateWithVscode(context, vscode) {
     own(commands.registerCommand("codexWorker." + name, handler));
 
   const watch = () => createJobWatcher({ store, pollIntervalMs: config().get("pollIntervalMs", 1500),
-    onTimelineChange(id) { detailManager.notifyJobUpdated(id); return logs.update(id); } });
+    onJobArtifactChange(id, file) {
+      chatManager.notifyJobUpdated(id);
+      if (file === "timeline.jsonl") return logs.update(id);
+    } });
   let watcher = watch();
   own({ dispose: () => watcher.dispose() });
   own(workspace.onDidChangeConfiguration(event => {

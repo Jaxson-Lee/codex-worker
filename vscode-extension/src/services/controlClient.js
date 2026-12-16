@@ -6,7 +6,33 @@ const { execFile } = require("node:child_process");
 const { setTimeout: delay } = require("node:timers/promises");
 const os = require("node:os");
 const path = require("node:path");
+const { pathToFileURL } = require("node:url");
+const { randomUUID } = require("node:crypto");
 const { normalizedPath, resolveJobsDir } = require("../data/jobStore");
+
+const validId = id => typeof id === "string" && /^[\w-][\w.-]*$/.test(id);
+
+async function writeStop(dir, ctl) {
+  const file = path.join(dir, "cancel.json");
+  const data = { actor: "user", reason: "user_stop", requested_at: new Date().toISOString() };
+  const protocol = path.join(path.dirname(ctl), "control-protocol.mjs");
+  if (existsSync(protocol)) {
+    const { writeJsonAtomic } = await import(pathToFileURL(protocol).href);
+    return writeJsonAtomic(file, data);
+  }
+  // Standalone extension or older installation without the server helper.
+  const tmp = path.join(dir, ".cancel.json." + process.pid + "." + randomUUID() + ".tmp");
+  try {
+    await fs.writeFile(tmp, JSON.stringify(data), { flag: "wx" });
+    for (let attempt = 0; ; attempt++) {
+      try { return await fs.rename(tmp, file); }
+      catch (err) {
+        if (attempt >= 4 || !["EPERM", "EBUSY", "EACCES"].includes(err.code)) throw err;
+        await delay(10 * 2 ** attempt);
+      }
+    }
+  } finally { await fs.rm(tmp, { force: true }); }
+}
 
 function createControlClient({ vscode = require("vscode"), store, extensionPath = path.resolve(__dirname, "../.."),
   jobsDir = store?.getJobsDir, timeoutMs = 5000, execute = execFile } = {}) {
@@ -22,7 +48,8 @@ function createControlClient({ vscode = require("vscode"), store, extensionPath 
 
   async function verify(job) {
     const dir = path.resolve(job.dir);
-    if (normalizedPath(path.dirname(dir)) !== normalizedPath(root()) ||
+    if (!validId(job.meta.job_id) || path.basename(dir) !== job.meta.job_id ||
+        normalizedPath(path.dirname(dir)) !== normalizedPath(root()) ||
         !(await fs.lstat(dir)).isDirectory()) throw new Error("Invalid job directory");
     const current = JSON.parse(await fs.readFile(path.join(dir, "meta.json"), "utf8"));
     if (!current.job_id || current.job_id !== job.meta.job_id || current.started_at !== job.meta.started_at)
@@ -30,9 +57,15 @@ function createControlClient({ vscode = require("vscode"), store, extensionPath 
     return current;
   }
 
-  function invoke(action, job, prompt) {
+  function invoke(action, job, prompt, itemId) {
     const args = [resolveWorkerCtlPath(), action, "--job-id", job.meta.job_id];
-    if (action === "resume") args.push("--prompt-stdin");
+    if (["resume", "steer", "queue"].includes(action)) {
+      if (typeof prompt !== "string" || !prompt.trim()) throw new Error("Missing prompt");
+      args.push("--prompt-stdin");
+    }
+    if (action === "queue-remove") args.push("--item-id", itemId);
+    else args.push("--actor", "user");
+    if (action === "cancel") args.push("--reason", "user_stop");
     args.push("--jobs-dir", root());
     return new Promise((resolve, reject) => {
       const child = execute("node", args, { windowsHide: true }, (err, stdout) => {
@@ -46,6 +79,14 @@ function createControlClient({ vscode = require("vscode"), store, extensionPath 
       child.stdin.on("error", reject);
       child.stdin.end(prompt);
     });
+  }
+
+  async function intervene(action, job, prompt, itemId) {
+    if (disposed || job.meta.status !== "running") throw new Error("Job is not running");
+    if (action === "queue-remove" && !validId(itemId)) throw new Error("Invalid queue item id");
+    // The CLI handles a natural completion racing with steer/queue.
+    await verify(job);
+    return invoke(action, job, prompt, itemId);
   }
 
   async function resumeJob(job, prompt) {
@@ -71,10 +112,16 @@ function createControlClient({ vscode = require("vscode"), store, extensionPath 
         current.supervisor_pid !== supervisor_pid) return false;
     store.markCancelling(id);
     try {
-      // The supervisor owns the child process and handles cancellation during recovery too.
-      await fs.writeFile(path.join(job.dir, "cancel.requested"), "", { flag: "wx" });
-    } catch (err) {
-      if (err.code !== "EEXIST") {
+      await invoke("cancel", job);
+    } catch {
+      try {
+        const latest = await verify(job);
+        if (disposed || latest.status !== "running" || latest.pid !== pid || latest.supervisor_pid !== supervisor_pid) {
+          store.clearCancelling(id);
+          return latest.status === "cancelled";
+        }
+        await writeStop(job.dir, resolveWorkerCtlPath());
+      } catch (err) {
         store.clearCancelling(id);
         throw err;
       }
@@ -89,6 +136,9 @@ function createControlClient({ vscode = require("vscode"), store, extensionPath 
       await delay(200);
     }
     if (disposed) return false;
+    // A v1.5 supervisor only observes the legacy marker.
+    if (!current.root_job_id && !current.actor && (await verify(job)).status === "running")
+      await fs.writeFile(path.join(job.dir, "cancel.requested"), "", { flag: "a" });
     const action = await window.showWarningMessage("Cancellation requested; still waiting for worker exit",
       "Recheck", "View Logs");
     if (action === "Recheck") await store.refreshJob(id);
@@ -114,6 +164,9 @@ function createControlClient({ vscode = require("vscode"), store, extensionPath 
   }
 
   return { resolveWorkerCtlPath, resumeJob, retryJob, cancelJob, clearCompletedJobs,
+    steerJob: (job, prompt) => intervene("steer", job, prompt),
+    queueJob: (job, prompt) => intervene("queue", job, prompt),
+    removeQueuedJob: (job, itemId) => intervene("queue-remove", job, undefined, itemId),
     dispose() { disposed = true; } };
 }
 

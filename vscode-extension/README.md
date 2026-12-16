@@ -1,14 +1,16 @@
-# Codex Worker Monitor · v1.5.0
+# Codex Worker Monitor · v1.6.0
 
 Track local OpenAI Codex CLI jobs launched by the [codex-worker Antigravity plugin](https://github.com/Jaxson-Lee/codex-worker). Install the plugin and start a job, then open **Codex Workers** in the Activity Bar.
 
 - Browse jobs by workspace and Antigravity conversation title, or switch to a flat list.
 - Check running counts in the status bar and follow live logs from the sidebar.
-- Inspect changed files and Git diffs, open results, or request cancellation from the job menu.
+- Inspect changed files and Git diffs, open results, or request cancellation from the chat panel.
 
-## Worker Workbench
+## Worker Workbench in 1.6.0
 
-Select a job to open its detail WebviewPanel. Timeline cards pair command starts and results, show plan progress and link to Markdown results. Use **Switch Task** to search the current workspace scope, or **Filter by Status** to narrow the tree. Completion notifications are batched by scope.
+Open a thread card in a workspace pane to see the full Markdown conversation, collapsible steps, Changes and Diagnostics. **Steer** interrupts the current turn and sends new instructions immediately. **Queue** waits for the turn to finish. **Stop** tells the coordinator to leave the job stopped.
+
+Use **Switch Task** to search the current workspace scope, or **Filter by Status** to filter the cards. Completion notifications are batched by scope.
 
 **Open Diff** uses Task Diff Snapshots when both versions are available and falls back to the current Git diff. **Open Current Git Diff** always shows live workspace changes, which may include unrelated edits.
 

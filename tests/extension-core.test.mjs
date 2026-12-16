@@ -235,7 +235,9 @@ test("watcher debounces timeline events and releases finished jobs", async t => 
     handles.set(dir, handle);
     return handle;
   }
-  const watcher = f.keep(createJobWatcher({ ...f, watch, debounceMs: 5, onTimelineChange: id => tails.push(id) }));
+  const watcher = f.keep(createJobWatcher({ ...f, watch, debounceMs: 5, onJobArtifactChange(id, file) {
+    if (file === "timeline.jsonl") tails.push(id);
+  } }));
   await watcher.ready;
   assert.equal(handles.size, 2);
   await f.put("a", "completed");
