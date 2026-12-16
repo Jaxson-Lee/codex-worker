@@ -58,6 +58,13 @@ function control(name) {
 }
 
 export const cancel = control("cancel.json");
+export const TUI_TAKEOVER = "user_tui_takeover";
+
+export function takeoverSuccessor(request, parentId) {
+  if (request?.reason !== TUI_TAKEOVER || request.successor_job_id === parentId) return null;
+  try { return assertValidJobId(request.successor_job_id); }
+  catch { return null; } // A malformed link must not prevent stopping the job.
+}
 export const steer = control("steer.json");
 export const steerAck = control("steer.ack.json");
 export const queue = control("queue.json");

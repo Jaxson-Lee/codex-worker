@@ -56,6 +56,12 @@
     "configuration": {
       "title": "Codex Worker",
       "properties": {
+        "codexWorker.tuiLocation": {
+          "type": "string",
+          "enum": ["editor", "panel"],
+          "default": "editor",
+          "description": "Where to open the interactive Codex TUI terminal when taking over a worker session."
+        },
         "codexWorker.jobsDir": {
           "type": "string",
           "default": "",
@@ -133,6 +139,12 @@
       }
     },
     "commands": [
+      {
+        "command": "codexWorker.openInTui",
+        "title": "Open in Codex TUI",
+        "category": "Codex Worker",
+        "icon": "$(terminal)"
+      },
       {
         "command": "codexWorker.refresh",
         "title": "Refresh",

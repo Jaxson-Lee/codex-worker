@@ -156,6 +156,16 @@ textarea { width: 100%; max-height: 22vh; resize: none; background: transparent;
 .segment { display: flex; background: var(--soft); border-radius: 20px; padding: 2px; }
 .segment button { border-color: transparent; border-radius: inherit; }
 .segment [aria-pressed=true] { background: var(--vscode-button-secondaryBackground); color: var(--vscode-button-secondaryForeground); }
+.tui-notice:not([hidden]) {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 12px;
+  margin-bottom: 8px;
+  border-left: 3px solid var(--vscode-charts-purple);
+  background: var(--vscode-textBlockQuote-background);
+}
+.tui-notice button { flex: none; }
 #queue { max-height: 12vh; overflow: auto; }
 #queue .row { padding-bottom: 7px; }
 #queue span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }

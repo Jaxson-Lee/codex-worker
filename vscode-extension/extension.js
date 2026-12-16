@@ -106,7 +106,37 @@ function activateWithVscode(context, vscode) {
     try { return await execute("markdown.showPreview", file); }
     catch { return window.showTextDocument(await workspace.openTextDocument(file)); }
   }
+  const tuiTerminals = new Map();
+  if (window.onDidCloseTerminal) own(window.onDidCloseTerminal(closed => {
+    for (const [key, terminal] of tuiTerminals) {
+      if (terminal === closed) tuiTerminals.delete(key);
+    }
+  }));
+  function openInTui(jobOrItem) {
+    if (!jobOrItem) return switchTask(openInTui);
+    const job = jobOf(jobOrItem);
+    const thread = store.getThreadByJobId(job.meta.job_id);
+    const { meta } = thread?.latestJob || job;
+    const threadKey = thread?.threadKey || meta.session_id || meta.job_id;
+    const existing = tuiTerminals.get(threadKey);
+    if (existing) return existing.show(false);
+    if (!meta.session_id) {
+      return window.showWarningMessage("The Codex session is still starting. Try again shortly.");
+    }
+    const terminal = window.createTerminal({
+      name: "Codex TUI · " + (meta.label || meta.job_id),
+      cwd: meta.effective_cwd || meta.cwd,
+      shellPath: process.execPath,
+      shellArgs: [controlClient.resolveWorkerCtlPath(), "attach-tui", "--job-id", meta.job_id,
+        "--jobs-dir", store.getJobsDir()],
+      location: config().get("tuiLocation", "editor") === "panel"
+        ? vscode.TerminalLocation?.Panel : vscode.TerminalLocation?.Editor,
+    });
+    tuiTerminals.set(threadKey, terminal);
+    terminal.show(false);
+  }
   const actions = {
+    openInTui,
     openLogs: job => logs.open(job),
     openStderr: job => openArtifact(job, "stderr.log"),
     openRawEvents: job => openArtifact(job, "events.jsonl"),
@@ -138,7 +168,7 @@ function activateWithVscode(context, vscode) {
     chatManager.open(store.getJob(reply.job_id) || reply.job_id);
     return reply;
   }
-  async function switchTask() {
+  async function switchTask(open = openDetails) {
     const choices = store.getScopedJobs().map(job => {
       const m = job.meta;
       const elapsed = Math.max(0, Math.floor(((Date.parse(m.finished_at) || Date.now()) - Date.parse(m.started_at)) / 1000));
@@ -147,7 +177,7 @@ function activateWithVscode(context, vscode) {
           m.workspace_name || m.original_cwd || m.cwd, (elapsed || 0) + "s"].join(" · ") };
     });
     const pick = await window.showQuickPick(choices, { matchOnDescription: true, matchOnDetail: true });
-    if (pick) openDetails(pick.job);
+    if (pick) return open(pick.job);
   }
   function update(key, value) {
     const settings = config();
@@ -158,7 +188,7 @@ function activateWithVscode(context, vscode) {
   const handlers = {
     refresh: () => store.refresh(true),
     reveal() { store.markFailuresSeen(); return execute("codexWorker.workersView.focus"); },
-    openDetails, switchTask,
+    openDetails, switchTask: () => switchTask(),
     async filterStatus() {
       const pick = await window.showQuickPick(["all", "running", "attention", "failed", "completed"]);
       if (pick) store.setStatusFilter(pick);
@@ -170,6 +200,7 @@ function activateWithVscode(context, vscode) {
     openJobsDir: () => revealDir(store.getJobsDir()),
     openSettings: () => execute("workbench.action.openSettings", "codexWorker"),
     openJobDirectory: actions.openJobDir,
+    openInTui,
     openLogs: item => openDetails(item, "diagnostics"),
     openOutputChannel: item => actions.openLogs(jobOf(item)),
     openStderr: actions.openStderr,
