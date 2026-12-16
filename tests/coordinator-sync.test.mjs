@@ -69,6 +69,46 @@ for (const kind of ["user_steer", "user_queue"]) {
   });
 }
 
+const takeover = { status: "cancelled", cancelled_by: "user", cancel_reason: "user_tui_takeover",
+  superseded_by_job_id: "B" };
+const tuiTurn = { actor: "user", intervention_kind: "user_tui_takeover" };
+const activeTui = { ...tuiTurn, status: "running", phase: "tui_active", pid: null, tui_pid: process.pid };
+
+test("TUI takeover waits past orphan grace and returns the completed user turn", async t => {
+  const { put, wait } = fixture(t);
+  put("B", activeTui);
+  put("A", takeover);
+  const pending = wait("A", "--poll-ms", "100");
+  await delay(6000);
+  put("B", tuiTurn);
+  const { jobs: [job], timed_out } = await pending;
+  assert.equal(timed_out, false);
+  assert.equal(job.requested_job_id, "A");
+  assert.equal(job.job_id, "B");
+  assert.equal(job.status, "completed");
+  assert.equal(job.user_intervened, true);
+  assert.deepEqual(job.interventions, [
+    { job_id: "B", kind: "user_tui_takeover", prompt_preview: "", status: "completed" }
+  ]);
+  assert.equal(job.recommended_action, "read_latest_result");
+});
+
+test("resume guard directs even acknowledged resumes to wait for the active TUI", t => {
+  const { root, put } = fixture(t);
+  put("A", takeover);
+  put("B", activeTui);
+  const guard = checkResumeGuard(root, "A", { acknowledgeUserInterventions: true });
+  assert.equal(guard.ok, false);
+  assert.equal(guard.allowed, false);
+  assert.equal(guard.tui_active, true);
+  assert.equal(guard.latest_job_id, "B");
+  assert.equal(guard.error, "User is actively interacting in Codex TUI (job B). Wait for the TUI session to exit before resuming.");
+  assert.match(guard.wait_command, /wait-job\.mjs.* B /);
+  put("B", tuiTurn);
+  assert.equal(checkResumeGuard(root, "A").allowed, false);
+  assert.equal(checkResumeGuard(root, "B").allowed, true);
+});
+
 test("cycle and hop limits interrupt waits and prevent unsafe resume", async t => {
   const { root, put, wait } = fixture(t);
   for (let i = 0; i < 22; i++) put(String(i), { superseded_by_job_id: String(i + 1) });
@@ -139,7 +179,9 @@ test("orphan grace applies on the active tail", async t => {
   const { put, wait } = fixture(t);
   put("A", { superseded_by_job_id: "B" });
   put("B", { status: "running" });
-  const result = await wait("A", "--poll-ms", "100");
+  put("T", { ...activeTui, pid: process.pid, tui_pid: null });
+  const result = await wait("A", "T", "--poll-ms", "100");
+  assert.equal(result.jobs[1].status, "interrupted");
   assert.ok(result.elapsed_seconds >= 5 && result.elapsed_seconds < 8);
   assert.equal(result.jobs[0].job_id, "B");
   assert.equal(result.jobs[0].status, "interrupted");

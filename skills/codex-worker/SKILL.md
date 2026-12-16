@@ -56,6 +56,7 @@ Always give Codex enough concrete context so it executes cleanly on the first tr
 - Never tight-loop poll `codex_result` or `codex_status`. During `reconnecting`, `degraded_https` or `recovering`, keep waiting and never start a duplicate blank worker.
 - On `user_stopped_do_not_auto_restart`, never retry, resume or restart automatically. Report that the user stopped the job and ask what to do next.
 - On `user_intervened: true`, read `codex_result(latest_job_id)` (use the waiter's tail `job_id`). Treat user instructions in `interventions` and `thread_interventions` as authoritative overrides of the original brief.
+- When `wait-job` follows a `user_tui_takeover`, wait for the user to finish, then treat the TUI conversation and changes at `latest_job_id` as authoritative. If `codex_resume` reports `tui_active`, run its `wait_command` without interrupting the user.
 - If `codex_resume` blocks a running turn, use its `wait_command` and let the user finish. For a stale job, review the latest result and resume `latest_job_id`. Only set `acknowledge_user_interventions: true` after incorporating the updates.
 - For manual recovery of a coordinator job with a `session_id`, check for user intervention first. If still active and under coordinator control, use `codex_cancel(job_id)`, then `codex_resume(job_id=..., prompt="Continue unfinished work")` after termination.
 - Whenever the user asks *"how is Codex doing?"* or *"show Codex logs"*:

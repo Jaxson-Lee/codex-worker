@@ -145,13 +145,14 @@ function createWorkersSidebarViewProvider({ vscode, extensionUri, store, actions
       case "copyText":
         if (!validId(msg.text)) return;
         return actions.copyText ? actions.copyText(msg.text) : vscode.env.clipboard.writeText(msg.text);
-      case "stopThread": case "openThread": case "openThreadDiff": {
+      case "stopThread": case "openThread": case "openThreadDiff": case "openInTui": {
         if (!validId(msg.jobId)) return;
         const job = store.getJob(msg.jobId);
         if (job?.meta.job_id !== msg.jobId) return;
         const card = payload().workspaces.flatMap(w => w.sessions).flatMap(s => s.threads)
           .find(t => t.latestJobId === msg.jobId);
         if (!card) return;
+        if (msg.type === "openInTui") return actions.openInTui(job);
         if (msg.type === "openThread") {
           if (!validId(msg.threadKey) || msg.threadKey !== card.threadKey) return;
           return actions.openThread ? actions.openThread(job, card.threadKey) : command("openDetails", job);
