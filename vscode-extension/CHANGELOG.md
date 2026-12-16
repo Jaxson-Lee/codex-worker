@@ -2,9 +2,9 @@
 
 ## 1.6.0
 
-- Group thread cards in collapsible workspace panes and reuse one chat panel across follow-ups.
-- Show Markdown replies, command steps, file changes and diagnostics as job artifacts update.
-- Send Steer, Queue and Stop from chat. The coordinator follows new turns and checks for user instructions before resuming.
+- Group thread cards in evenly split collapsible workspace panes with optional `task_name` / `wave` / `mod` hierarchy badges, automatic finished-thread retention, and one reusable chat panel across follow-ups.
+- Show untruncated Markdown replies, collapsible command steps, file changes and diagnostics as job artifacts update.
+- Send Steer, Queue and Stop from chat, or click **Open in TUI** to attach a persistent native Codex CLI TUI in an editor terminal tab with automatic coordinator handover on exit.
 
 ## 1.5.0
 
