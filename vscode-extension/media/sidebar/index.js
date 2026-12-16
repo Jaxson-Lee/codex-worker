@@ -58,6 +58,7 @@
     if (card.userIntervened) add(meta, "span", "pill accent", "User intervened");
     if (card.queuedCount) add(meta, "span", "pill accent", card.queuedCount + " queued");
     const tools = add(row, "div", "tools");
+    button(tools, "TUI", () => send("openInTui", { jobId })).title = "Open in Codex TUI";
     if (card.active) button(tools, "■ Stop", () => send("stopThread", { jobId }), "stop");
     if (card.changesCount) button(tools, "± Diff", () => send("openThreadDiff", { jobId }));
     button(tools, "Copy ID", () => send("copyText", { text: jobId }));
