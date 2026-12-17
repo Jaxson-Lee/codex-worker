@@ -27,7 +27,9 @@ function hierarchyFields(latest, root) {
   const clean = value => typeof value === "string" && value.trim().slice(0, 80);
   const field = key => clean(latest[key]) || clean(root[key]) || null;
   const mod = field("mod");
-  return { taskName: field("task_name"), wave: field("wave"), mod, modColorIndex: modColorIndex(mod) };
+  const source = latest.hierarchy_source || root.hierarchy_source;
+  return { hierarchySource: ["explicit", "inferred"].includes(source) ? source : null,
+    taskName: field("task_name"), wave: field("wave"), mod, modColorIndex: modColorIndex(mod) };
 }
 
 function normalizedPath(cwd) {
@@ -50,7 +52,6 @@ function computeIdleSeconds(m, now = Date.now()) {
 }
 
 const STATUS_META = {
-  tui_active: ["terminal", "charts.purple", "In TUI"],
   steering: ["sync~spin", "charts.blue", "Steering…"],
   user_stopped: ["circle-slash", "charts.yellow", "Stopped by you"],
   cancelling: ["loading~spin", "descriptionForeground", "Cancelling..."],
@@ -69,8 +70,7 @@ function deriveDisplayState(m, isCancelling = false) {
   let state = m.status;
   if (m.cancelled_by === "user" && m.cancel_reason === "user_stop") state = "user_stopped";
   else if (state === "running") {
-    if (m.phase === "tui_active") state = "tui_active";
-    else if (isCancelling) state = "cancelling";
+    if (isCancelling) state = "cancelling";
     else if (m.phase === "steering") state = "steering";
     else if (m.phase === "recovering" || m.health === "recovering") state = "recovering";
     else if (["stalled", "reconnecting", "degraded_https"].includes(m.health)) state = m.health;
@@ -172,8 +172,8 @@ function createJobStore({ vscode = require("vscode"), jobsDir, config, concurren
       .filter(({ meta }) => filter === "all" || (filter === "attention" ? attention(meta) : meta.status === filter));
     const hash = createHash("sha256");
     hash.update(JSON.stringify([counts, diagnostics, filter, only, get("groupBy"), [...cancelling], [...unseen],
-      [...jobs.values()].map(({ meta: m }) => [m.job_id, m.status, m.phase, m.tui_pid, m.session_id, m.root_job_id,
-        m.task_name, m.wave, m.mod, m.label, m.parent_job_id, m.queued_count, m.superseded_by_job_id,
+      [...jobs.values()].map(({ meta: m }) => [m.job_id, m.status, m.phase, m.session_id, m.root_job_id,
+        m.hierarchy_source, m.task_name, m.wave, m.mod, m.label, m.parent_job_id, m.queued_count, m.superseded_by_job_id,
         m.actor, m.intervention_kind, m.cancelled_by, m.cancel_reason]),
       running.map(({ meta }) => [meta.job_id, meta.current_activity, meta.health])]));
     for (const job of visible) {

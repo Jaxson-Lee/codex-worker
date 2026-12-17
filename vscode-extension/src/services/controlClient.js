@@ -1,7 +1,7 @@
 "use strict";
 
 const fs = require("node:fs/promises");
-const { existsSync } = require("node:fs");
+const { existsSync, realpathSync, statSync } = require("node:fs");
 const { execFile } = require("node:child_process");
 const { setTimeout: delay } = require("node:timers/promises");
 const os = require("node:os");
@@ -41,9 +41,48 @@ function createControlClient({ vscode = require("vscode"), store, extensionPath 
   const { window, commands } = vscode;
   let disposed = false;
 
-  function resolveWorkerCtlPath(base = extensionPath) {
-    const local = path.resolve(base, "../server/worker-ctl.mjs");
-    return existsSync(local) ? local : path.join(os.homedir(), ".gemini/config/plugins/codex-worker/server/worker-ctl.mjs");
+  function* candidates(base, job) {
+    yield config().get("pluginPath");
+    yield process.env.CODEX_WORKER_CTL_PATH;
+    yield process.env.CODEX_WORKER_PLUGIN_DIR;
+    yield path.resolve(base, "../server/worker-ctl.mjs");
+    try { yield path.resolve(realpathSync(base), "../server/worker-ctl.mjs"); } catch {}
+    yield job?.meta?.plugin_root;
+    for (const known of store?.getAllJobs?.() || []) yield known.meta?.plugin_root;
+    for (const folder of vscode.workspace.workspaceFolders || []) {
+      if (!folder.uri?.fsPath) continue;
+      for (const dir of [".agents", ".agent", "_agents", "_agent"])
+        yield path.join(folder.uri.fsPath, dir, "plugins/codex-worker");
+    }
+    for (const dir of [".gemini/config", ".gemini/antigravity", ".gemini/antigravity-cli", ".antigravity"])
+      yield path.join(os.homedir(), dir, "plugins/codex-worker");
+    if (process.env.XDG_CONFIG_HOME)
+      for (const dir of ["gemini", "antigravity"])
+        yield path.join(process.env.XDG_CONFIG_HOME, dir, "plugins/codex-worker");
+  }
+
+  function resolveWorkerCtlPath(base = extensionPath, job) {
+    const seen = new Set();
+    for (const hint of candidates(base, job)) {
+      if (typeof hint !== "string" || !hint.trim()) continue;
+      const dir = path.resolve(hint.trim().replace(/^~(?=[\\/]|$)/, () => os.homedir()));
+      const file = path.basename(dir) === "worker-ctl.mjs" ? dir : path.join(dir, "server/worker-ctl.mjs");
+      if (seen.has(file)) continue;
+      seen.add(file);
+      try { if (statSync(file).isFile()) return file; } catch {}
+    }
+    return null;
+  }
+
+  function requireWorkerCtlPath(job) {
+    const file = resolveWorkerCtlPath(extensionPath, job);
+    if (file) return file;
+    const message = "Cannot find worker-ctl.mjs. Set codexWorker.pluginPath to the plugin directory.";
+    const option = "Configure Plugin Path";
+    Promise.resolve(window.showErrorMessage?.(message, option)).then(choice => {
+      if (choice === option) return commands.executeCommand("workbench.action.openSettings", "codexWorker.pluginPath");
+    });
+    throw Object.assign(new Error(message), { code: "NO_WORKER_CTL" });
   }
 
   async function verify(job) {
@@ -57,12 +96,14 @@ function createControlClient({ vscode = require("vscode"), store, extensionPath 
     return current;
   }
 
-  function invoke(action, job, prompt, itemId) {
-    const args = [resolveWorkerCtlPath(), action, "--job-id", job.meta.job_id];
+  function invoke(action, job, prompt, itemId, fields) {
+    const args = [requireWorkerCtlPath(job), action, "--job-id", job.meta.job_id];
     if (["resume", "steer", "queue"].includes(action)) {
       if (typeof prompt !== "string" || !prompt.trim()) throw new Error("Missing prompt");
       args.push("--prompt-stdin");
     }
+    for (const [key, value] of Object.entries(fields || {}))
+      args.push("--" + key.replace("_", "-") + "=" + value);
     if (action === "queue-remove") args.push("--item-id", itemId);
     else args.push("--actor", "user");
     if (action === "cancel") args.push("--reason", "user_stop");
@@ -79,6 +120,42 @@ function createControlClient({ vscode = require("vscode"), store, extensionPath 
       child.stdin.on("error", reject);
       child.stdin.end(prompt);
     });
+  }
+
+  async function classifyJob(job, { task_name, wave, mod, label }) {
+    await verify(job);
+    const fields = Object.fromEntries(Object.entries({ task_name, wave, mod, label })
+      .filter(([, value]) => typeof value === "string"));
+    try {
+      return await invoke("classify", job, undefined, undefined, fields);
+    } catch (err) {
+      if (!["NO_WORKER_CTL", "ENOENT"].includes(err.code) &&
+          !/unknown (option|command|action)|unsupported (action|command|classify)|cannot find module .*worker-ctl\.mjs/i.test(err.message)) throw err;
+      const jobs = store.getThreadByJobId(job.meta.job_id)?.jobs || [job];
+      const base = await fs.realpath(root());
+      async function checked(member) {
+        const file = path.join(member.dir, "meta.json");
+        if (!(await fs.lstat(file)).isFile() ||
+            normalizedPath(await fs.realpath(file)) !== normalizedPath(path.join(base, member.meta.job_id, "meta.json")))
+          throw new Error("Invalid job metadata path");
+        return verify(member);
+      }
+      for (const member of jobs) await checked(member);
+      for (const member of jobs) {
+        const meta = await checked(member);
+        for (const [key, value] of Object.entries(fields)) {
+          if (value) meta[key] = value;
+          else delete meta[key];
+        }
+        meta.hierarchy_source = "explicit";
+        const tmp = path.join(member.dir, ".meta." + randomUUID() + ".tmp");
+        try {
+          await fs.writeFile(tmp, JSON.stringify(meta, null, 2) + "\n", { flag: "wx", mode: 0o600 });
+          await fs.rename(tmp, path.join(member.dir, "meta.json"));
+        } finally { await fs.rm(tmp, { force: true }); }
+      }
+      return { ok: true };
+    } finally { await store.refresh(true); }
   }
 
   async function intervene(action, job, prompt, itemId) {
@@ -113,14 +190,18 @@ function createControlClient({ vscode = require("vscode"), store, extensionPath 
     store.markCancelling(id);
     try {
       await invoke("cancel", job);
-    } catch {
+    } catch (error) {
+      if (error.code === "NO_WORKER_CTL") {
+        store.clearCancelling(id);
+        throw error;
+      }
       try {
         const latest = await verify(job);
         if (disposed || latest.status !== "running" || latest.pid !== pid || latest.supervisor_pid !== supervisor_pid) {
           store.clearCancelling(id);
           return latest.status === "cancelled";
         }
-        await writeStop(job.dir, resolveWorkerCtlPath());
+        await writeStop(job.dir, requireWorkerCtlPath(job));
       } catch (err) {
         store.clearCancelling(id);
         throw err;
@@ -235,7 +316,7 @@ function createControlClient({ vscode = require("vscode"), store, extensionPath 
     return removed;
   }
 
-  return { resolveWorkerCtlPath, resumeJob, retryJob, cancelJob, clearCompletedJobs, pruneOldJobs,
+  return { resolveWorkerCtlPath, requireWorkerCtlPath, classifyJob, resumeJob, retryJob, cancelJob, clearCompletedJobs, pruneOldJobs,
     steerJob: (job, prompt) => intervene("steer", job, prompt),
     queueJob: (job, prompt) => intervene("queue", job, prompt),
     removeQueuedJob: (job, itemId) => intervene("queue-remove", job, undefined, itemId),

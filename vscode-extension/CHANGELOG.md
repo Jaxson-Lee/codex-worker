@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.6.1
+
+- Remove the Open in TUI command. Use Steer, Queue and Stop in the chat panel.
+- The coordinator follows new turns and checks for user instructions before resuming.
+
 ## 1.6.0
 
 - Group thread cards in evenly split collapsible workspace panes with optional `task_name` / `wave` / `mod` hierarchy badges, automatic finished-thread retention, and one reusable chat panel across follow-ups.

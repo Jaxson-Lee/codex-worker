@@ -7,10 +7,6 @@ export function validJobId(id) {
   return typeof id === "string" && /^[\w-][\w.-]*$/.test(id) && !id.startsWith("--");
 }
 
-export function isTuiActive(meta) {
-  return meta?.status === "running" && meta?.phase === "tui_active";
-}
-
 export function isUserStop(meta) {
   return meta.cancelled_by === "user" && meta.cancel_reason === "user_stop";
 }
@@ -89,12 +85,7 @@ export function checkResumeGuard(jobsRoot, targetJobId, { acknowledgeUserInterve
   const result = { latest_job_id: latestJobId, thread_interventions: summarizeInterventions(updates) };
   let error = chainError;
   if (!error && latestMeta.status === "running") {
-    if (isTuiActive(latestMeta)) {
-      result.tui_active = true;
-      error = `User is actively interacting in Codex TUI (job ${latestJobId}). Wait for the TUI session to exit before resuming.`;
-    } else {
-      error = "Wait for running job " + latestJobId + " before resuming";
-    }
+    error = "Wait for running job " + latestJobId + " before resuming";
     const script = fileURLToPath(new URL("./wait-job.mjs", import.meta.url));
     result.wait_command = 'node "' + script + '" ' + latestJobId + ' --jobs-dir "' + path.resolve(jobsRoot) + '"';
   } else if (!error && acknowledgeUserInterventions !== true && updates.some(m => m.actor === "user")) {

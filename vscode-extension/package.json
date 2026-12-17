@@ -2,7 +2,7 @@
   "name": "codex-worker-monitor",
   "displayName": "Codex Worker Monitor",
   "publisher": "jaxsonlee1212",
-  "version": "1.6.0",
+  "version": "1.6.1",
   "description": "Real-time sidebar, status bar, live logs, diff view, and cancellation monitor for codex-worker (Antigravity + OpenAI Codex CLI).",
   "license": "MIT",
   "icon": "media/icon.png",
@@ -56,11 +56,11 @@
     "configuration": {
       "title": "Codex Worker",
       "properties": {
-        "codexWorker.tuiLocation": {
+        "codexWorker.pluginPath": {
           "type": "string",
-          "enum": ["editor", "panel"],
-          "default": "editor",
-          "description": "Where to open the interactive Codex TUI terminal when taking over a worker session."
+          "default": "",
+          "scope": "machine",
+          "description": "Path to the codex-worker Antigravity plugin directory (or server/worker-ctl.mjs). Leave empty to auto-detect."
         },
         "codexWorker.jobsDir": {
           "type": "string",
@@ -139,12 +139,6 @@
       }
     },
     "commands": [
-      {
-        "command": "codexWorker.openInTui",
-        "title": "Open in Codex TUI",
-        "category": "Codex Worker",
-        "icon": "$(terminal)"
-      },
       {
         "command": "codexWorker.refresh",
         "title": "Refresh",
@@ -265,6 +259,12 @@
         "title": "Resume Job",
         "category": "Codex Worker",
         "icon": "$(debug-continue)"
+      },
+      {
+        "command": "codexWorker.editClassification",
+        "title": "Edit Worker Classification...",
+        "category": "Codex Worker",
+        "icon": "$(tag)"
       },
       {
         "command": "codexWorker.retryJob",

@@ -21,7 +21,6 @@ function buildChatHtml(webview, extensionUri, vscode = require("vscode")) {
 <footer>
 <button id="jump" hidden>↓ New activity</button>
 <div id="composer">
-<div id="tui-notice" class="tui-notice" role="status" hidden></div>
 <div id="queue"></div>
 <textarea rows="2" aria-label="Message worker" placeholder="Message worker…"></textarea>
 <div id="controls" class="row"></div>
@@ -116,7 +115,7 @@ function createWorkerChatManager({ vscode = require("vscode"), extensionUri, sto
     const job = thread.latestJob;
     if (!validId(idOf(job))) return;
     switch (type) {
-      case "openInTui": case "openLogs": case "openStderr": case "openRawEvents":
+      case "openLogs": case "openStderr": case "openRawEvents":
       case "openJobDir": case "openResultFile": case "openFile": case "openDiff": {
         const id = msg.jobId ?? idOf(job);
         if (!validId(id)) return;
@@ -136,8 +135,6 @@ function createWorkerChatManager({ vscode = require("vscode"), extensionUri, sto
     }
 
     if (state.busy || idOf(job) !== state.payload.latestJobId) return;
-    if (job.meta.status === "running" && job.meta.phase === "tui_active" &&
-        ["steer", "queue", "resume", "retry", "promoteQueuedToSteer"].includes(type)) return;
     const prompt = typeof msg.prompt === "string" && msg.prompt.trim();
     if (["steer", "queue", "resume"].includes(type) && !prompt) return;
     const item = validId(itemId) && state.payload.queuedItems?.find(entry => entry.id === itemId);

@@ -289,3 +289,63 @@ test("control validates metadata, pipes stdin, and reports cancellation timeout"
   await assert.rejects(ctl.clearCompletedJobs([{ ...done, dir: f.root }]), /Invalid job directory/);
   assert.equal(await ctl.clearCompletedJobs([done]), 1);
 });
+
+test("worker control discovery priority and missing script settings action", async t => {
+  const f = await fixture(t);
+  const { root, vscode, settings } = f;
+  t.mock.method(os, "homedir", () => root);
+  for (const key of ["CODEX_WORKER_CTL_PATH", "CODEX_WORKER_PLUGIN_DIR", "XDG_CONFIG_HOME"]) {
+    const old = process.env[key];
+    t.after(() => { if (old === undefined) delete process.env[key]; else process.env[key] = old; });
+    delete process.env[key];
+  }
+  const install = async dir => {
+    const file = path.join(root, dir, "server/worker-ctl.mjs");
+    await fs.mkdir(path.dirname(file), { recursive: true });
+    await fs.writeFile(file, "");
+    return file;
+  };
+  const base = path.join(root, "linked/ext");
+  const target = path.join(root, "real/ext");
+  let extBase = target;
+  await fs.mkdir(target, { recursive: true });
+  await fs.mkdir(path.dirname(base));
+  try {
+    await fs.symlink(target, base, "junction");
+    extBase = base;
+  } catch (err) {
+    if (err.code !== "EPERM") throw err;
+  }
+  const ctl = createControlClient({ ...f, extensionPath: extBase });
+  const job = await f.put("running");
+  vscode.window.showErrorMessage = (_, option) => {
+    assert.equal(option, "Configure Plugin Path");
+    return option;
+  };
+  await assert.rejects(ctl.queueJob(job, "test"), /worker-ctl/);
+  assert.deepEqual(f.calls.pop(), ["workbench.action.openSettings", "codexWorker.pluginPath"]);
+  const resolve = () => ctl.resolveWorkerCtlPath(extBase, job);
+  const check = async dir => {
+    const file = await install(dir);
+    assert.equal(resolve(), file);
+  };
+  process.env.XDG_CONFIG_HOME = path.join(root, "xdg");
+  await check("xdg/gemini/plugins/codex-worker");
+  await check(".gemini/config/plugins/codex-worker");
+  await check("project/.agents/plugins/codex-worker");
+  await f.put("known", "completed", { plugin_root: path.join(root, "known") });
+  await f.store.refresh();
+  await check("known");
+  job.meta.plugin_root = path.join(root, "hint");
+  await check("hint");
+  await check("real");
+  if (extBase === base) await check("linked");
+  process.env.CODEX_WORKER_PLUGIN_DIR = path.join(root, "env");
+  await check("env");
+  process.env.CODEX_WORKER_CTL_PATH = await install("direct");
+  assert.equal(resolve(), process.env.CODEX_WORKER_CTL_PATH);
+  settings.pluginPath = "~/configured";
+  await check("configured");
+  settings.pluginPath = await install("script");
+  assert.equal(resolve(), settings.pluginPath);
+});

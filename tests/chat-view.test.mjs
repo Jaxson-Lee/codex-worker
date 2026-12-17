@@ -59,7 +59,7 @@ function fixture(t) {
   const client = {};
   for (const name of ["cancelJob", "steerJob", "queueJob", "retryJob", "resumeJob", "removeQueuedJob",
     "openBestDiff", "openCurrentGitDiff", "openFile", "openLogs", "openStderr", "openRawEvents",
-    "openJobDir", "openResultFile", "openInTui", "copyText"]) {
+    "openJobDir", "openResultFile", "copyText"]) {
     client[name] = async (target, ...args) => {
       calls.push([name, target.id ?? target, ...args]);
       return { ok: true };
@@ -152,18 +152,6 @@ test("controls lock across awaits and promote only after removing the known item
   assert.match(errors[0], /gone/);
   await panel.send({ type: "queue", prompt: "next" });
   assert.deepEqual(calls.slice(4), [["queueJob", "B", "next"]]);
-});
-
-test("TUI focus targets the latest job and blocks competing host submissions", async t => {
-  const { manager, jobs, calls } = fixture(t);
-  Object.assign(jobs.at(-1).meta, { status: "running", phase: "tui_active" });
-  const { send } = manager.open("A");
-  await send({ type: "ready" });
-  await send({ type: "openInTui", jobId: "foreign" });
-  await send({ type: "openInTui" });
-  for (const type of ["steer", "queue", "promoteQueuedToSteer"])
-    await send({ type, prompt: "draft", itemId: "q-1" });
-  assert.deepEqual(calls, [["openInTui", "B"]]);
 });
 
 test("strict allowlist, thread membership and file scopes", async t => {
@@ -260,28 +248,4 @@ test("live DOM keeps drafts, selection, manual folds and scroll, intercepts rela
   assert.equal(input.value, "");
   const statusBox = nodes.main.children.find(node => node.id === "local-status");
   assert.ok(statusBox && statusBox.hidden === false);
-  nodes.header.children.find(el => el.textContent === "Open in TUI").onclick();
-  assert.equal(posted.at(-1).type, "openInTui");
-  input.value = "pending draft";
-  input.oninput();
-  receive({ type: "state", payload: { threadKey: "S", active: true, meta: { phase: "tui_active" },
-    turns: [{ jobId: "A", actor: "user_tui_takeover" }], queuedItems } });
-  assert.equal(article().children[0].children[0].textContent, "You · TUI");
-  assert.match(article().children.at(-1).textContent, /handed over/);
-  assert.ok(nodes.header.children.some(el => el.textContent === "Focus TUI"));
-  const notice = nodes["#tui-notice"];
-  assert.equal(notice.hidden, false);
-  assert.match(notice.children[0].textContent, /close TUI to resume web chat/);
-  notice.children[1].onclick();
-  assert.equal(posted.at(-1).type, "openInTui");
-  assert.ok(nodes["#controls"].children[0].children.every(el => el.disabled));
-  assert.equal(nodes["#controls"].children.at(-1).disabled, true);
-  assert.equal(nodes["#queue"].children[0].children.at(-1).disabled, true);
-  const count = posted.length;
-  input.onkeydown({ key: "Enter", ctrlKey: true, preventDefault() {} });
-  assert.equal(posted.length, count);
-  update("running");
-  assert.equal(notice.hidden, true);
-  assert.equal(nodes["#controls"].children.at(-1).disabled, false);
-  assert.equal(input.value, "pending draft");
 });

@@ -22,27 +22,21 @@ const state = (store, options = {}) => buildSidebarPayload({ vscode, store, conf
 const cards = payload => payload.workspaces.flatMap(w => w.sessions.flatMap(s => s.threads));
 
 test("optional levels, rollups and expansion follow workspace activity", () => {
-  const jobs = [job("a", "/here", { task_name: "Old", wave: "W", mod: "Mod B" }),
+  const jobs = [job("a", "/here", { task_name: "Old", wave: "W", mod: "Mod B", hierarchy_source: "inferred" }),
     job("b", "/here", { task_name: "Old" }), job("c", "/here", { wave: "W", status: "failed" }),
     job("d", "/here"), job("e", "/here", { coordinator_id: "new", started_at: "2026-05-01" })];
   const [recent, older] = state({ getVisibleJobs: () => jobs }).workspaces[0].sessions;
   assert.ok(recent.defaultExpanded && older.defaultExpanded);
   assert.deepEqual(older.nodes.map(n => n.kind), ["task", "wave", "thread"]);
   const [task, wave] = older.nodes;
+  assert.equal(task.inferred, false);
+  assert.equal(task.children[0].inferred, true);
   assert.equal(task.defaultExpanded, false);
   assert.equal(task.doneCount, 2);
   assert.equal(task.children[0].children[0].thread.modColorIndex, 1);
   assert.equal(task.children[1].kind, "thread");
   assert.ok(wave.defaultExpanded && wave.failedCount === 1);
   assert.equal(older.threads.length, 4);
-});
-
-test("running TUI takes precedence over stale health and ends with the job", () => {
-  const meta = { status: "running", phase: "tui_active", health: "stalled" };
-  const display = jobStore.deriveDisplayState(meta);
-  assert.equal(display.state, "tui_active");
-  assert.equal(display.label, "In TUI");
-  assert.equal(jobStore.deriveDisplayState({ ...meta, status: "completed" }).state, "completed");
 });
 
 test("fresh 16-byte nonce, local assets and restrictive CSP", () => {
@@ -122,7 +116,7 @@ test("provider lifecycle, badge, allowlist, stale and malformed input, error han
   const provider = createWorkersSidebarViewProvider({ vscode: { ...vscode, window: { showErrorMessage: m => calls.push(m) } },
     extensionUri: "/ext", store, actions: {
       openThread: (j, key) => calls.push([j, key]), openThreadDiff: j => calls.push(j),
-      openInTui: j => calls.push(["tui", j]),
+      editClassification: j => calls.push(["edit", j]),
       copyText: text => calls.push(text), openSettings: () => calls.push("settings"),
       showAllWorkspaces: () => calls.push("all"), openJobsDir() { throw Error("missing"); },
     }, controlClient: { cancelJob: j => calls.push(["stop", j]) } });
@@ -134,13 +128,13 @@ test("provider lifecycle, badge, allowlist, stale and malformed input, error han
   assert.equal(messages.length, 2);
   for (const msg of [null, {}, { type: "openFile" }, { type: "constructor" }, { type: "stopThread", jobId: ".." },
     { type: "openThread", jobId: "latest", threadKey: "other" }, { type: "openThreadDiff", jobId: "first" },
-    { type: "openInTui", jobId: "first" }, { type: "openInTui", jobId: "foreign" },
     { type: "stopThread", jobId: "unknown" }, { type: "copyText", text: ["bad"] },
     { type: "copyText", text: "a".repeat(256) }, { type: "setStatusFilter", filter: "bad" }]) await receive(msg);
   assert.deepEqual(calls, []);
   assert.equal(filter, "all");
-  await receive({ type: "openInTui", jobId: "latest" });
-  assert.deepEqual(calls.pop(), ["tui", latest]);
+  await receive({ type: "editClassification", jobId: "first" });
+  await receive({ type: "editClassification", jobId: "latest" });
+  assert.deepEqual(calls.pop(), ["edit", latest]);
   for (const type of ["openThread", "stopThread", "openThreadDiff", "copyText", "openSettings", "showAllWorkspaces", "refresh", "openJobsDir"]) {
     await receive({ type, jobId: "latest", threadKey: "session", text: "latest" });
   }
@@ -182,11 +176,13 @@ test("client renders literal text, persists collapse, ticks locally and routes d
     Date: { now: () => now }, setInterval(fn, ms) { assert.equal(ms, 1000); tick = fn; },
   });
   const payload = state({ getThreads: () => [thread] });
-  cards(payload)[0].displayState = jobStore.deriveDisplayState({ ...latest.meta, phase: "tui_active" });
+  render(state({ getVisibleJobs: () => [job("i", "/here", {
+    task_name: "T", wave: "W", mod: "M", hierarchy_source: "inferred" })] }));
+  assert.equal(main.querySelectorAll(".is-inferred").length, 3);
+  assert.match(main.find("M").title, /Auto-classified/);
+  main.find("✎").click();
+  assert.equal(sent.pop(), "editClassification");
   render(payload);
-  assert.equal(main.find("In TUI").dataset.state, "tui_active");
-  main.find("TUI").click();
-  assert.equal(sent.pop(), "openInTui");
   assert.ok(main.find(latest.meta.current_activity));
   assert.ok(main.find("1 running · 0/1 done"));
   main.querySelector(".branch-header").click();

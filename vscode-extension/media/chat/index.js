@@ -74,11 +74,10 @@
 
   function renderTurn(turn) {
     const article = document.createElement("article");
-    const takeover = turn.actor === "user_tui_takeover" || turn.interventionKind === "user_tui_takeover";
-    const user = takeover || turn.actor === "user";
+    const user = turn.actor === "user";
     const bubble = add(article, "div", null, user ? "bubble user" : "bubble coordinator");
     const labels = { user_steer: "You · Steered", user_queue: "You · Queued", user_followup: "You · Follow-up" };
-    add(bubble, "strong", takeover ? "You · TUI" : user ? labels[turn.interventionKind] || "You" :
+    add(bubble, "strong", user ? labels[turn.interventionKind] || "You" :
       turn.actor === "auto_recovery" ? "Auto-Recovery" : "Antigravity", "pill");
     const prompt = turn.prompt || "";
     const lines = prompt.split("\n");
@@ -102,7 +101,6 @@
       };
       copy(article, message.raw);
     }
-    if (takeover) add(article, "div", "Session handed over to Codex TUI.", "banner");
     if (turn.systemBanner) add(article, "div", turn.systemBanner.text, "banner");
     return article;
   }
@@ -210,8 +208,6 @@
     if (data.active) button(parent, data.cancelling ? "Stopping…" : "Stop",
       () => post("stop"), "stop").disabled = busy || data.cancelling;
   }
-  const tuiActive = () => data.active && data.meta.phase === "tui_active";
-  const openInTui = () => post("openInTui");
   function header() {
     const head = $("header");
     head.replaceChildren();
@@ -224,7 +220,6 @@
       data.taskName, data.wave].filter(Boolean).join(" / "),
       duration(data.totalElapsedMs), data.meta.model, data.meta.sandbox,
       usage && ((usage.input_tokens || 0) + (usage.output_tokens || 0)).toLocaleString() + " tokens"]), "muted");
-    button(head, data.meta.phase === "tui_active" ? "Focus TUI" : "Open in TUI", openInTui);
     button(head, "Changes (" + (data.changes?.files?.length || 0) + ")",
       () => showDrawer(drawer === "changes" ? null : "changes"));
     button(head, "Diagnostics", () => showDrawer(drawer === "diagnostics" ? null : "diagnostics"));
@@ -241,7 +236,7 @@
   const isLocalStatus = () => /^\/status$/i.test(input.value.trim());
   function validate() {
     sendButton.disabled = !data || !input.value.trim() ||
-      (!isLocalStatus() && (tuiActive() || busy || data.cancelling || (!data.active && !data.meta.session_id)));
+      (!isLocalStatus() && (busy || data.cancelling || (!data.active && !data.meta.session_id)));
   }
   function submit() {
     if (!data || sendButton.disabled) return;
@@ -268,20 +263,13 @@
     }
   };
   function composer() {
-    const notice = $("#tui-notice");
-    notice.replaceChildren();
-    notice.hidden = !tuiActive();
-    if (tuiActive()) {
-      add(notice, "span", "Session is currently open in Codex TUI — continue in the terminal tab or close TUI to resume web chat.");
-      button(notice, "Focus TUI", openInTui);
-    }
     const queue = $("#queue");
     queue.replaceChildren();
     for (const item of data.queuedItems || []) {
       const row = add(queue, "div", null, "row");
       add(row, "span", "Queued · " + item.prompt, "grow");
       button(row, "Cancel queued", () => post("removeQueued", { itemId: item.id })).disabled = busy;
-      button(row, "Steer now", () => post("promoteQueuedToSteer", { itemId: item.id })).disabled = busy || !data.active || tuiActive();
+      button(row, "Steer now", () => post("promoteQueuedToSteer", { itemId: item.id })).disabled = busy || !data.active;
     }
     controls.replaceChildren();
     if (data.active) {
@@ -290,7 +278,6 @@
         const option = button(segment, key === "steer" ? "Steer" : "Queue",
           () => { mode = key; save(); composer(); input.focus(); });
         option.setAttribute("aria-pressed", String(mode === key));
-        option.disabled = tuiActive();
       }
     } else if (["failed", "cancelled"].includes(data.meta.status))
       button(controls, "Retry", () => post("retry")).disabled = busy;

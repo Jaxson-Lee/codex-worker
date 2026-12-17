@@ -1,6 +1,8 @@
 # Codex Worker Integration
 
-For multi-step, wave, or module plans, the AGY coordinator should pass `task_name`, `wave`, and `mod` on `codex_start`, `codex_review`, and `codex_resume`. For example, use `task_name: "Desktop Chat UX"`, `wave: "Wave 1"`, `mod: "Mod A"`, and a short `label: "Control Plane"`. Keep grouping prefixes out of the label. Resumes inherit omitted fields from the parent.
+On every `codex_start`, `codex_review`, and `codex_resume`, AGY must supply all four fields even when the user names no waves or modules. Choose a 2-5 word `task_name` for the current user request and reuse it across follow-up batches. Number each parallel or sequential dispatch batch `Wave 1`, `Wave 2`, ... in `wave`. Assign `mod` in launch order, starting with `Mod A`, `Mod B`, ... in each wave. Give each job a crisp short `label` without grouping prefixes. Resumes inherit omitted hierarchy fields.
+
+Use `codex_classify` with `job_id` or `job_ids` to correct or regroup entire existing threads. Supply only fields to change. Use null or an empty string to clear `task_name`, `wave`, or `mod`. For example, `node server/worker-ctl.mjs classify --job-id ID --wave "Wave 2"` moves the thread to Wave 2.
 
 Automatic retention keeps the 20 newest finished worker threads per workspace by default. Running and queued threads are protected. Set `CODEX_WORKER_KEEP_FINISHED_PER_WORKSPACE` to 1–500 to change the limit or 0 to disable pruning. Codex session files are unaffected.
 
@@ -16,6 +18,5 @@ Do not ask the user to manually run terminal commands to inspect `~/.codex/sessi
 - Never tight-loop poll `codex_result` or `codex_status`. During `reconnecting`, `degraded_https` or `recovering`, keep waiting and never start a duplicate blank worker.
 - On `user_stopped_do_not_auto_restart`, never retry, resume or restart automatically. Report that the user stopped the job and ask what to do next.
 - On `user_intervened: true`, read `codex_result(latest_job_id)` (use the waiter's tail `job_id`). Treat user instructions in `interventions` and `thread_interventions` as authoritative overrides of the original brief.
-- When `wait-job` follows a `user_tui_takeover`, wait for the user to finish, then treat the TUI conversation and changes at `latest_job_id` as authoritative. If `codex_resume` reports `tui_active`, run its `wait_command` without interrupting the user.
 - If `codex_resume` blocks a running turn, use its `wait_command` and let the user finish. For a stale job, review the latest result and resume `latest_job_id`. Only set `acknowledge_user_interventions: true` after incorporating the updates.
 - For manual recovery of a coordinator job with a `session_id`, check for user intervention first. If still active and under coordinator control, use `codex_cancel(job_id)`, then `codex_resume(job_id=..., prompt="Continue unfinished work")` after termination.

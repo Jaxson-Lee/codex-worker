@@ -41,13 +41,22 @@
     }
   }
 
+  function markInferred(element) {
+    element.className += " is-inferred";
+    element.title = "Auto-classified — click Edit Classification to adjust";
+  }
+
   function renderCard(body, card) {
     const { latestJobId: jobId, threadKey, displayState } = card;
     const row = add(body, "article", "worker-card" + (card.active ? " active" : ""));
     const open = button(row, null, () => send("openThread", { threadKey, jobId }), "open");
     open.dataset.focus = "open:" + jobId;
     const heading = add(open, "span", "heading");
-    if (card.mod) add(heading, "span", "mod-badge mod-c-" + card.modColorIndex, card.mod).title = card.mod;
+    if (card.mod) {
+      const badge = add(heading, "span", "mod-badge mod-c-" + card.modColorIndex, card.mod);
+      badge.title = card.mod;
+      if (card.hierarchySource === "inferred") markInferred(badge);
+    }
     add(heading, "strong", "title", card.title).title = card.title;
     const status = add(heading, "span", "pill status", displayState.label);
     status.dataset.state = displayState.state;
@@ -60,9 +69,9 @@
     if (card.userIntervened) add(meta, "span", "pill accent", "User intervened");
     if (card.queuedCount) add(meta, "span", "pill accent", card.queuedCount + " queued");
     const tools = add(row, "div", "tools");
-    button(tools, "TUI", () => send("openInTui", { jobId })).title = "Open in Codex TUI";
     if (card.active) button(tools, "■ Stop", () => send("stopThread", { jobId }), "stop");
     if (card.changesCount) button(tools, "± Diff", () => send("openThreadDiff", { jobId }));
+    button(tools, "✎", () => send("editClassification", { jobId })).title = "Edit Classification";
     button(tools, "Copy ID", () => send("copyText", { text: jobId }));
     if (threadKey !== card.rootJobId) button(tools, "Copy session", () => send("copyText", { text: threadKey }));
     for (const tool of tools.children) tool.dataset.focus = tool.textContent + ":" + jobId;
@@ -81,7 +90,8 @@
     header.dataset.focus = "branch:" + node.id;
     header.title = [node.name, node.shortId].filter(Boolean).join(" · ");
     const arrow = add(header, "span", "arrow");
-    add(header, "span", "title", node.name);
+    const label = add(header, "span", "title", node.name);
+    if (node.inferred) markInferred(label);
     const progress = [node.runningCount && node.runningCount + " running",
       node.failedCount && node.failedCount + " failed",
       node.interruptedCount && node.interruptedCount + " interrupted",

@@ -2,7 +2,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { isTuiActive, isUserStop, MAX_CHAIN_HOPS, summarizeInterventions, validJobId } from "./thread-chain.mjs";
+import { isUserStop, MAX_CHAIN_HOPS, summarizeInterventions, validJobId } from "./thread-chain.mjs";
 
 const options = {
   mode: "all", timeout: 1800, "poll-ms": 1000,
@@ -82,16 +82,14 @@ function read(record, now) {
     record.visited.add(next);
     Object.assign(record, { id: next, watcher: null, meta: null, pid: null, deadSince: null });
   }
-  const tui = isTuiActive(m);
-  const pid = tui ? m.tui_pid || m.supervisor_pid : m.pid;
-  const orphaned = tui ? !alive(pid) : m.status === "running" && (
+  const orphaned = m.status === "running" && (
     m.phase === "recovering"
       ? Boolean(m.supervisor_pid) && !alive(m.supervisor_pid)
       : !alive(m.pid) && (!m.supervisor_pid || !alive(m.supervisor_pid))
   );
   if (orphaned) {
-    if (record.pid !== pid) record.deadSince = null;
-    record.pid = pid;
+    if (record.pid !== m.pid) record.deadSince = null;
+    record.pid = m.pid;
     record.deadSince ??= now;
   } else record.deadSince = null;
   const orphan = record.deadSince != null && now - record.deadSince >= 5000;

@@ -106,37 +106,7 @@ function activateWithVscode(context, vscode) {
     try { return await execute("markdown.showPreview", file); }
     catch { return window.showTextDocument(await workspace.openTextDocument(file)); }
   }
-  const tuiTerminals = new Map();
-  if (window.onDidCloseTerminal) own(window.onDidCloseTerminal(closed => {
-    for (const [key, terminal] of tuiTerminals) {
-      if (terminal === closed) tuiTerminals.delete(key);
-    }
-  }));
-  function openInTui(jobOrItem) {
-    if (!jobOrItem) return switchTask(openInTui);
-    const job = jobOf(jobOrItem);
-    const thread = store.getThreadByJobId(job.meta.job_id);
-    const { meta } = thread?.latestJob || job;
-    const threadKey = thread?.threadKey || meta.session_id || meta.job_id;
-    const existing = tuiTerminals.get(threadKey);
-    if (existing) return existing.show(false);
-    if (!meta.session_id) {
-      return window.showWarningMessage("The Codex session is still starting. Try again shortly.");
-    }
-    const terminal = window.createTerminal({
-      name: "Codex TUI · " + (meta.label || meta.job_id),
-      cwd: meta.effective_cwd || meta.cwd,
-      shellPath: process.execPath,
-      shellArgs: [controlClient.resolveWorkerCtlPath(), "attach-tui", "--job-id", meta.job_id,
-        "--jobs-dir", store.getJobsDir()],
-      location: config().get("tuiLocation", "editor") === "panel"
-        ? vscode.TerminalLocation?.Panel : vscode.TerminalLocation?.Editor,
-    });
-    tuiTerminals.set(threadKey, terminal);
-    terminal.show(false);
-  }
   const actions = {
-    openInTui,
     openLogs: job => logs.open(job),
     openStderr: job => openArtifact(job, "stderr.log"),
     openRawEvents: job => openArtifact(job, "events.jsonl"),
@@ -149,7 +119,7 @@ function activateWithVscode(context, vscode) {
     extensionUri, transcriptBuilder }));
   const sidebarProvider = own(createWorkersSidebarViewProvider({
     ...deps, extensionUri, controlClient, actions: {
-      ...actions, openThread: job => openDetails(job),
+      ...actions, editClassification, openThread: job => openDetails(job),
       openThreadDiff: job => openDetails(job, "changes"),
     },
   }));
@@ -185,7 +155,23 @@ function activateWithVscode(context, vscode) {
       ? vscode.ConfigurationTarget.Workspace : vscode.ConfigurationTarget.Global;
     return settings.update(key, value, target);
   }
+  async function editClassification(item) {
+    if (!item) return switchTask(editClassification);
+    const job = jobOf(item);
+    const thread = store.getThreadByJobId(job.meta.job_id);
+    const latest = thread?.latestJob || job;
+    const fields = {};
+    for (const [key, name] of Object.entries({ task_name: "Task", wave: "Wave", mod: "Mod", label: "Label" })) {
+      const value = latest.meta[key] || thread?.rootJob?.meta[key] || "";
+      const input = await window.showInputBox({ title: "Edit Worker Classification", value,
+        prompt: name + (key === "label" ? "" : " (leave empty to clear)") });
+      if (input === undefined) return;
+      fields[key] = input.trim();
+    }
+    await controlClient.classifyJob(latest, fields);
+  }
   const handlers = {
+    editClassification,
     refresh: () => store.refresh(true),
     reveal() { store.markFailuresSeen(); return execute("codexWorker.workersView.focus"); },
     openDetails, switchTask: () => switchTask(),
@@ -200,7 +186,6 @@ function activateWithVscode(context, vscode) {
     openJobsDir: () => revealDir(store.getJobsDir()),
     openSettings: () => execute("workbench.action.openSettings", "codexWorker"),
     openJobDirectory: actions.openJobDir,
-    openInTui,
     openLogs: item => openDetails(item, "diagnostics"),
     openOutputChannel: item => actions.openLogs(jobOf(item)),
     openStderr: actions.openStderr,

@@ -27,7 +27,7 @@ import readline from "node:readline";
 import { promisify } from "node:util";
 import {
   resolveSafeJobDir, isPidAlive, readJsonSafe, writeJsonAtomic, withJobLock,
-  cancel, steer, steerAck, queue, queuedItems, TUI_TAKEOVER, takeoverSuccessor,
+  cancel, steer, steerAck, queue, queuedItems,
 } from "./control-protocol.mjs";
 import { pruneOldThreads } from "./retention.mjs";
 
@@ -45,6 +45,10 @@ const COORDINATOR_ID = (
   process.env.CODEX_COORDINATOR_ID?.trim()
 )?.slice(0, 64) || `agy-${new Date(COORDINATOR_STARTED_AT).toTimeString().slice(0, 5).replace(":", "")}-${crypto.randomBytes(2).toString("hex")}`;
 
+const PLUGIN_ROOT = path.resolve(fileURLToPath(new URL("..", import.meta.url)));
+const hierarchyKeys = ["task_name", "wave", "mod"];
+const dispatchGuide = " Always pass task_name (2-5 words for the user request, reused across follow-up batches), wave (Wave 1, Wave 2, ... per parallel or sequential batch), mod (Mod A, Mod B, ... in launch order within each wave), and a crisp short label without prefixes, even when unnamed by the user. Use codex_classify to regroup existing jobs.";
+
 const coordinatorProperties = {
   task_name: { type: "string", maxLength: 80, description: "Feature or task group." },
   wave: { type: "string", maxLength: 80, description: "Plan stage, e.g. Wave 1." },
@@ -54,7 +58,7 @@ const coordinatorProperties = {
 };
 
 function hierarchy(args, previous) {
-  return Object.fromEntries(["task_name", "wave", "mod"].map(key => {
+  return Object.fromEntries(hierarchyKeys.map(key => {
     const value = args[key] ?? previous?.[key];
     return [key, typeof value === "string" ? value.trim().slice(0, 80).trimEnd() || null : null];
   }));
@@ -63,6 +67,7 @@ function hierarchy(args, previous) {
 function coordinator(args, previous) {
   return {
     ...hierarchy(args, previous),
+    hierarchy_source: hierarchyKeys.some(k => args[k] != null) ? "explicit" : previous?.hierarchy_source ?? null,
     coordinator_id: String(args.coordinator_id ?? previous?.coordinator_id ?? "").trim().slice(0, 64) || COORDINATOR_ID,
     coordinator_name: String(args.coordinator_name ?? previous?.coordinator_name ?? "").trim().slice(0, 80) || null,
   };
@@ -100,6 +105,7 @@ async function lookupCoordinatorName(meta) {
 function jobOrigin(meta) {
   return {
     ...hierarchy(meta),
+    hierarchy_source: meta.hierarchy_source ?? null,
     coordinator_id: meta.coordinator_id || null,
     coordinator_name: meta.coordinator_name || null,
     workspace_name: meta.workspace_name || path.basename(meta.cwd || "") || meta.cwd || null,
@@ -215,7 +221,6 @@ function resolveCodexBinary() {
 }
 
 const CODEX_BIN = resolveCodexBinary();
-export { CODEX_BIN, boundedCapture, captureBaseline, captureChanges };
 // Run Node CLI shims directly, without a shell wrapper or an extra process.
 const nodeShim = /\.[cm]?js$/i.test(CODEX_BIN);
 const executable = nodeShim ? process.execPath : CODEX_BIN;
@@ -455,10 +460,124 @@ function readMeta(jobId) {
   }
 }
 
+function scanJobs(root) {
+  const jobs = new Map();
+  for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    try {
+      const dir = resolveSafeJobDir(root, entry.name);
+      const meta = readJsonSafe(path.join(dir, "meta.json"));
+      if (meta?.job_id === entry.name) jobs.set(entry.name, meta);
+    } catch { /* Skip unsafe or inaccessible entries. */ }
+  }
+  if (path.resolve(root) === path.resolve(JOBS_ROOT)) {
+    for (const [id, { meta }] of activeJobs) {
+      syncClassification(meta, jobs.get(id));
+      jobs.set(id, meta);
+    }
+  }
+  return jobs;
+}
+
+function windowMs(key, fallback) {
+  const seconds = Number(process.env[key]?.trim() || fallback);
+  return 1000 * (Number.isFinite(seconds) && seconds >= 0 ? seconds : fallback);
+}
+
+function normalizeWorkspace(dir) {
+  const absolute = path.resolve(dir);
+  return process.platform === "win32" ? absolute.toLowerCase() : absolute;
+}
+
+function inferHierarchy(origin, cwd, label) {
+  if (hierarchyKeys.every(k => origin[k])) return;
+  origin.hierarchy_source = "inferred";
+  const reuse = windowMs("CODEX_WORKER_TASK_REUSE_WINDOW_SEC", 7200);
+  const batch = windowMs("CODEX_WORKER_WAVE_BATCH_WINDOW_SEC", 120);
+  const now = Date.now();
+  const workspace = normalizeWorkspace(cwd);
+  const recent = reuse ? [...scanJobs(JOBS_ROOT).values()].filter(m => {
+    const dir = m.original_cwd || m.cwd;
+    return m.coordinator_id === origin.coordinator_id && typeof dir === "string" && dir &&
+      normalizeWorkspace(dir) === workspace && Date.parse(m.started_at) >= now - reuse;
+  }).sort((a, b) => Date.parse(b.started_at) - Date.parse(a.started_at)) : [];
+  const title = String(label || "").trim().replace(/^(?:(?:wave[ _-]*\d+|mod[ _-]*(?:[a-z]|\d+))[\s:_-]+)+/i, "")
+    .replace(/[-_\s]+/g, " ").trim();
+  origin.task_name ||= hierarchy(recent[0] || {}).task_name ||
+    (title || origin.coordinator_name || "Untitled Task").slice(0, 80).trimEnd();
+  const task = recent.filter(m => m.task_name === origin.task_name);
+  if (!origin.wave) {
+    const join = task.find(m => m.status === "running" || (batch && Date.parse(m.started_at) >= now - batch));
+    const highest = task.reduce((n, m) => Math.max(n, Number(/^Wave (\d+)$/i.exec(m.wave)?.[1] || 0)), 0);
+    origin.wave = join ? join.wave || "Wave 1" : "Wave " + (highest + 1);
+  }
+  if (!origin.mod) {
+    const used = new Set(task.filter(m => (m.wave || "Wave 1") === origin.wave).map(m => m.mod));
+    for (let i = 1; ; i++) {
+      const mod = "Mod " + (i <= 26 ? String.fromCharCode(64 + i) : i);
+      if (!used.has(mod)) { origin.mod = mod; break; }
+    }
+  }
+}
+
+// A separate worker-ctl process can classify a job between supervisor writes.
+function syncClassification(meta, disk) {
+  if (disk?.hierarchy_source === "explicit") {
+    Object.assign(meta, hierarchy(disk), { label: disk.label, hierarchy_source: "explicit" });
+  }
+}
+
+export function classifyJobs(jobsRoot, targetIds, patch) {
+  if (!Array.isArray(targetIds) || !targetIds.length) throw new Error("Missing job_id or job_ids");
+  const changes = { hierarchy_source: "explicit" };
+  for (const key of [...hierarchyKeys, "label"]) {
+    const value = patch[key];
+    if (value === undefined) continue;
+    if (typeof value !== "string" && !(key !== "label" && value === null))
+      throw new Error("Invalid " + key);
+    changes[key] = key === "label" ? value.trim() : hierarchy(patch)[key];
+  }
+  const jobs = scanJobs(jobsRoot);
+  const selected = new Set(targetIds);
+  for (const id of selected) {
+    resolveSafeJobDir(jobsRoot, id);
+    if (!jobs.has(id)) throw new Error("Job not found: " + id);
+  }
+  // Connect siblings even when their common parent has been pruned.
+  const groups = new Map();
+  function links(m) {
+    return [m.job_id, m.parent_job_id, m.root_job_id, m.session_id && "session:" + m.session_id].filter(Boolean);
+  }
+  for (const m of jobs.values()) {
+    for (const key of links(m)) {
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push(m.job_id);
+    }
+  }
+  for (const id of selected) {
+    for (const key of links(jobs.get(id))) {
+      for (const member of groups.get(key) || []) selected.add(member);
+      groups.delete(key);
+    }
+  }
+  for (const id of selected) {
+    const dir = resolveSafeJobDir(jobsRoot, id);
+    withJobLock(dir, () => {
+      const file = path.join(dir, "meta.json");
+      const meta = readJsonSafe(file);
+      if (meta?.job_id !== id) throw new Error("Job not found: " + id);
+      writeJsonAtomic(file, { ...meta, ...changes });
+      Object.assign(jobs.get(id), changes);
+    });
+  }
+  return { ok: true, updated_jobs: [...selected], updated_count: selected.size };
+}
+
 function writeMeta(meta) {
   const dir = jobDirOf(meta.job_id);
   withJobLock(dir, () => {
     const disk = readJsonSafe(path.join(dir, "meta.json"));
+    syncClassification(meta, disk);
     // Late coordinator lookups must not undo a detached continuation.
     if (disk && disk.status !== "running") {
       if (meta.coordinator_name && !disk.coordinator_name)
@@ -1000,6 +1119,7 @@ function spawnCodexJob({
     throw new Error(`Working directory does not exist: ${cwd}`);
   }
 
+  if (!parent_job_id && mode !== "resume") inferHierarchy(origin, cwd, label);
   const jobId = generateJobId(label || mode);
   const dir = jobDirOf(jobId);
   fs.mkdirSync(dir, { recursive: true });
@@ -1023,6 +1143,7 @@ function spawnCodexJob({
   const meta = {
     job_id: jobId,
     ...origin,
+    plugin_root: PLUGIN_ROOT,
     root_job_id: root_job_id || (parent_job_id && (readMeta(parent_job_id)?.root_job_id || parent_job_id)) || jobId,
     actor, intervention_kind, cancelled_by: null, cancel_reason: null,
     superseded_by_job_id: null, continued_by_job_ids: [], queued_count: pending.length,
@@ -1135,10 +1256,7 @@ function spawnCodexJob({
     if (meta.finished_at) return true;
     const stop = fs.existsSync(path.join(dir, "cancel.json")) && cancel.read(dir);
     if (stop || fs.existsSync(marker)) {
-      if (stop?.reason === TUI_TAKEOVER) {
-        job.cancel("user", TUI_TAKEOVER);
-        job.tuiSuccessor = takeoverSuccessor(stop, meta.job_id);
-      } else if (stop?.actor === "user") job.cancel("user", "user_stop");
+      if (stop?.actor === "user") job.cancel("user", "user_stop");
       else job.cancel();
     } else if (!job.cancelRequested) {
       if (!job.steering && fs.existsSync(path.join(dir, "steer.json"))) {
@@ -1313,19 +1431,20 @@ function spawnCodexJob({
   }
 
   function commitFinish(status, outcome) {
+    syncClassification(meta, readMeta(meta.job_id));
     // Serialize the last control read with CLI submissions and terminal publication.
     if (checkCancel()) status = "cancelled";
     const request = job.steering || steer.read(dir);
     const steering = meta.cancel_reason === "user_steer";
-    const takeover = meta.cancel_reason === TUI_TAKEOVER;
-    const items = takeover ? [] : queuedItems(dir);
+    const items = queuedItems(dir);
     let successor;
     let dispatchError;
     if (steering || (status === "completed" && items.length)) {
       try {
+        const submission = steering ? request : items[0];
         successor = spawnContinuation(meta, steering ? "steer" : "queue",
-          steering ? request.prompt : items[0].prompt, {
-            ...hierarchy(steering ? request : items[0], meta),
+          submission.prompt, {
+            ...hierarchy(submission),
             actor: "user", intervention_kind: steering ? "user_steer" : "user_queue",
             pending: steering ? items : items.slice(1),
           });
@@ -1341,10 +1460,6 @@ function spawnCodexJob({
           steering ? "User steered task" : "Dispatched queued message", undefined,
           { job_id: successor.meta.job_id });
       }
-    } else if (takeover) {
-      meta.superseded_by_job_id = job.tuiSuccessor;
-      appendTimeline(job, "USER_TUI_TAKEOVER", "User took over in Codex TUI", undefined,
-        { job_id: job.tuiSuccessor });
     } else if (meta.cancel_reason === "user_stop") {
       appendTimeline(job, "USER_STOP", "Stopped by user");
     } else if (status === "failed" && outcome.stallReason) {
@@ -1686,10 +1801,9 @@ async function handleCodexStart(args) {
   ];
 
   const origin = coordinator(args);
-  const normalize = dir => process.platform === "win32" ? path.resolve(dir).toLowerCase() : path.resolve(dir);
   const similar = [...activeJobs.values()].map(j => j.meta)
     .filter(m => m.status === "running" && m.coordinator_id === origin.coordinator_id &&
-      normalize(m.cwd) === normalize(cwd))
+      normalizeWorkspace(m.cwd) === normalizeWorkspace(cwd))
     .map(({ job_id, label, phase, health, started_at, current_activity }) => ({
       job_id, label, phase, health, elapsed: formatDurationMs(Date.now() - Date.parse(started_at)), current_activity,
     }));
@@ -1832,6 +1946,7 @@ function launchResume(args) {
   if (parentJobId) {
     const active = activeJobs.get(parentJobId);
     prevMeta = active ? active.meta : readMeta(parentJobId);
+    if (active) syncClassification(prevMeta, readMeta(parentJobId));
     if (!prevMeta) {
       throw new Error(`Job not found: ${parentJobId}`);
     }
@@ -1940,6 +2055,7 @@ async function handleCodexStatus(args) {
   if (jobId) {
     const active = activeJobs.get(jobId);
     const meta = active ? active.meta : readMeta(jobId);
+    if (active) syncClassification(meta, readMeta(jobId));
     if (!meta) {
       throw new Error(`Job not found: ${jobId}`);
     }
@@ -2004,6 +2120,7 @@ async function handleCodexStatus(args) {
 
   // Overlay live in-memory jobs
   for (const [id, j] of activeJobs.entries()) {
+    syncClassification(j.meta, seen.get(id));
     seen.set(id, j.meta);
   }
 
@@ -2173,6 +2290,7 @@ async function handleCodexResult(args, progressToken) {
   }
 
   const meta = active ? active.meta : readMeta(jobId);
+  if (active) syncClassification(meta, readMeta(jobId));
   if (!meta) throw new Error(`Job not found: ${jobId}`);
 
   const maxMessageChars = Math.max(
@@ -2216,6 +2334,7 @@ async function handleCodexResult(args, progressToken) {
     job_id: meta.job_id,
     requested_job_id: requested,
     ...hierarchy(meta),
+    hierarchy_source: meta.hierarchy_source ?? null,
     ...threadStatus(meta, thread),
     thread_interventions: thread.interventions,
     user_interventions: thread.interventions,
@@ -2269,6 +2388,7 @@ async function handleCodexCancel(args) {
 
   const active = activeJobs.get(jobId);
   const meta = active ? active.meta : readMeta(jobId);
+  if (active) syncClassification(meta, readMeta(jobId));
   if (!meta) throw new Error(`Job not found: ${jobId}`);
 
   if (meta.status !== "running") {
@@ -2317,6 +2437,20 @@ async function handleCodexCancel(args) {
 // ---------------------------------------------------------------------------
 const TOOLS = [
   {
+    name: "codex_classify",
+    description: "Regroup entire job threads. Omitted fields stay unchanged. Null or empty hierarchy values clear them.",
+    inputSchema: {
+      type: "object",
+      anyOf: [{ required: ["job_id"] }, { required: ["job_ids"] }],
+      properties: {
+        job_id: { type: "string" },
+        job_ids: { type: "array", minItems: 1, items: { type: "string" } },
+        ...Object.fromEntries(hierarchyKeys.map(k => [k, { ...coordinatorProperties[k], type: ["string", "null"] }])),
+        label: { type: "string" },
+      },
+    },
+  },
+  {
     name: "codex_models",
     description:
       "Dynamically inspect the local Codex CLI version, the user's default model/reasoning effort in `~/.codex/config.toml`, and the live list of available models + supported reasoning efforts from `~/.codex/models_cache.json`. Always call this before overriding `model` or `reasoning_effort` instead of guessing model names.",
@@ -2334,7 +2468,7 @@ const TOOLS = [
   {
     name: "codex_start",
     description:
-      "Start an asynchronous local OpenAI Codex CLI task (`codex exec --json`). Returns immediately with a `job_id` so the coordinator can continue working and check progress via `codex_status` / `codex_logs` / `codex_result`.",
+      "Start an asynchronous local OpenAI Codex CLI task (`codex exec --json`). Returns immediately with a `job_id` so the coordinator can continue working and check progress via `codex_status` / `codex_logs` / `codex_result`." + dispatchGuide,
     inputSchema: {
       type: "object",
       properties: {
@@ -2390,7 +2524,7 @@ const TOOLS = [
   {
     name: "codex_review",
     description:
-      "Start an asynchronous local Codex code review (`codex exec review`) against uncommitted changes, a base branch, a specific commit, or custom instructions.",
+      "Start an asynchronous local Codex code review (`codex exec review`) against uncommitted changes, a base branch, a specific commit, or custom instructions." + dispatchGuide,
     inputSchema: {
       type: "object",
       properties: {
@@ -2441,7 +2575,7 @@ const TOOLS = [
   {
     name: "codex_resume",
     description:
-      "Continue a finished Codex job/session (`codex exec resume`) with follow-up instructions (e.g. fix review comments, add tests, iterate).",
+      "Continue a finished Codex job/session (`codex exec resume`) with follow-up instructions (e.g. fix review comments, add tests, iterate)." + dispatchGuide,
     inputSchema: {
       type: "object",
       properties: {
@@ -2596,6 +2730,10 @@ const TOOLS = [
 ];
 
 const TOOL_HANDLERS = {
+  codex_classify({ job_id, job_ids = [], ...patch }) {
+    if (!Array.isArray(job_ids)) throw new Error("Invalid job_ids");
+    return classifyJobs(JOBS_ROOT, job_id === undefined ? job_ids : [job_id, ...job_ids], patch);
+  },
   codex_models: handleCodexModels,
   codex_start: handleCodexStart,
   codex_review: handleCodexReview,

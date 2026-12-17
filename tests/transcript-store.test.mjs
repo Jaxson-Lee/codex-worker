@@ -48,11 +48,13 @@ test("hierarchy inherits per field and palette slots agree with chat", async t =
   }
   assert.equal(modColorIndex("General"), modColorIndex(" General "));
   const { store, put, diffService } = await fixture(t);
-  await put("root", { task_name: " Task ", wave: "W1", mod: "Mod G" });
+  await put("root", { hierarchy_source: "inferred", task_name: " Task ", wave: "W1", mod: "Mod G" });
   await put("child", { parent_job_id: "root", wave: "W2", started_at: stamp(4) });
   await store.refresh();
   const thread = store.getThreadByJobId("child");
   const payload = await createTranscriptBuilder({ diffService }).buildThreadPayload(thread, { store });
+  assert.equal(thread.hierarchySource, "inferred");
+  assert.equal(payload.hierarchySource, "inferred");
   for (const item of [thread, payload])
     assert.deepEqual([item.taskName, item.wave, item.mod, item.modColorIndex], ["Task", "W2", "Mod G", 6]);
 });
@@ -140,13 +142,13 @@ test("queue fallback and hidden job metadata trigger changes without duplicate n
   let count = 0;
   store.onDidChange(() => count++);
   for (const [key, value] of Object.entries({ queued_count: 0, actor: "user",
-    intervention_kind: "user_queue", superseded_by_job_id: "z", task_name: "T", wave: "W", mod: "M" })) {
+    intervention_kind: "user_queue", superseded_by_job_id: "z", hierarchy_source: "explicit", task_name: "T", wave: "W", mod: "M" })) {
     m[key] = value;
     await put("q", m);
     await store.refreshJob("q");
     await store.refresh();
   }
-  assert.equal(count, 7);
+  assert.equal(count, 8);
 });
 
 test("full events, safe HTML, paired tools, bounded UTF-8 output and chain totals", async t => {
@@ -357,4 +359,35 @@ test("Codex config deprecation errors downgrade to deduplicated WARN without inc
   assert.equal(turn.workItems[0].summary, msg);
   assert.equal(turn.workSummary.errors, 0);
   assert.equal(turn.assistantMessages[0].raw, "All good");
+});
+
+test("unsupported classify updates all turns and clears optional fields", async t => {
+  const f = await fixture(t);
+  await f.put("a", { wave: "old" });
+  await f.put("b", { parent_job_id: "a", started_at: stamp(3) });
+  await f.store.refresh();
+  const client = createControlClient({ ...f, execute(_, args) {
+    assert.equal(args[1], "classify");
+    throw Error("Unknown option '--task-name'");
+  } });
+  await client.classifyJob(f.store.getJob("b"), { task_name: "New", wave: "", mod: "M", label: "Edited" });
+  for (const id of ["a", "b"]) {
+    const m = f.store.getJob(id).meta;
+    assert.deepEqual([m.hierarchy_source, m.task_name, m.wave, m.mod, m.label],
+      ["explicit", "New", undefined, "M", "Edited"]);
+    assert.deepEqual(await fs.readdir(path.join(f.root, id)), ["meta.json"]);
+  }
+});
+
+test("classify CLI accepts spaces and empty optional values", async t => {
+  const f = await fixture(t);
+  await f.put("root", { mod: "old" });
+  await f.store.refresh();
+  const ctl = createControlClient(f);
+  const result = await ctl.classifyJob(f.store.getJob("root"), {
+    task_name: "New task", wave: "", mod: "", label: "New label"
+  });
+  assert.equal(result.ok, true);
+  const thread = f.store.getThreadByJobId("root");
+  assert.deepEqual([thread.taskName, thread.mod, thread.hierarchySource], ["New task", null, "explicit"]);
 });
